@@ -4,7 +4,6 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.app.Dialog
-import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ContentValues
 import android.content.ClipboardManager
@@ -28,6 +27,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.Gravity
 import android.view.MotionEvent
@@ -165,6 +165,16 @@ class MainActivity : AppCompatActivity() {
     private var adBlockEnabled = true
     private val playingYtTabs = mutableSetOf<String>()
     private var ytServiceRunning = false
+    // Pause dari notifikasi: service tetap hidup dengan tombol Play,
+    // polling tidak boleh menyalakannya lagi sendiri.
+    private var ytPausedByUser = false
+    private var lastYtTabId: String? = null
+    // Jeda sesudah Pause/Stop dari notifikasi: polling yang telat melihat
+    // video masih playing tidak boleh menghidupkan service lagi.
+    private var ytSuppressPollUntil = 0L
+    private val playbackControlListener: (String) -> Unit = { action ->
+        runOnUiThread { handlePlaybackControl(action) }
+    }
     private var askedNotificationPermission = false
     private val ytHandler = Handler(Looper.getMainLooper())
     private val ytPoll = object : Runnable {
@@ -269,6 +279,7 @@ class MainActivity : AppCompatActivity() {
         adBlockEnabled = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
             .getBoolean("adblock_enabled", true)
         loadState()
+        PlaybackService.controlListener = playbackControlListener
         root = FrameLayout(this).apply { setBackgroundColor(bg) }
         setContentView(root)
         showHome()
@@ -319,13 +330,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Cek berkala tab YouTube mana yang sedang memutar; jaga foreground
-     *  service hanya selama ada yang playing, dan cegah dua audio YT
-     *  bunyi barengan (yang belakangan playing menang, yang lain di-pause). */
+     *  service hanya selama ada yang playing (atau paused dari notifikasi),
+     *  dan cegah dua audio YT bunyi barengan (yang belakangan playing
+     *  menang, yang lain di-pause). */
     private fun pollYouTubePlayback() {
         val ytTabs = webViews.entries.filter { isYouTubeUrl(it.value.url ?: "") }
         if (ytTabs.isEmpty()) {
-            if (playingYtTabs.isNotEmpty()) {
+            if (playingYtTabs.isNotEmpty() || ytPausedByUser) {
                 playingYtTabs.clear()
+                ytPausedByUser = false
                 updatePlaybackService()
             }
             return
@@ -337,18 +350,23 @@ class MainActivity : AppCompatActivity() {
             ) { result ->
                 val playing = result == "true"
                 val wasPlaying = tabId in playingYtTabs
+                if (playing && System.currentTimeMillis() < ytSuppressPollUntil) {
+                    // Baru saja Pause/Stop dari notifikasi; abaikan sisa
+                    // status playing sampai video benar-benar berhenti.
+                    return@evaluateJavascript
+                }
                 if (playing && !wasPlaying) {
-                    // Audio YT lain yang sedang bunyi di-pause supaya tidak dobel.
+                    // King memutar manual (atau menekan Play): status
+                    // paused-dari-notifikasi selesai.
+                    ytPausedByUser = false
                     for (otherId in playingYtTabs.toList()) {
                         if (otherId != tabId) {
-                            webViews[otherId]?.evaluateJavascript(
-                                "document.querySelectorAll('video').forEach(function(v){v.pause();});",
-                                null
-                            )
+                            pauseYouTubeTab(otherId)
                             playingYtTabs.remove(otherId)
                         }
                     }
                     playingYtTabs += tabId
+                    lastYtTabId = tabId
                     updatePlaybackService()
                 } else if (!playing && wasPlaying) {
                     playingYtTabs.remove(tabId)
@@ -358,9 +376,66 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun pauseYouTubeTab(tabId: String) {
+        webViews[tabId]?.evaluateJavascript(
+            "(function(){try{var p=document.getElementById('movie_player');" +
+                "if(p&&p.pauseVideo)p.pauseVideo();}catch(e){}" +
+                "document.querySelectorAll('video').forEach(function(v){v.pause();});})()",
+            null
+        )
+    }
+
+    private fun playYouTubeTab(tabId: String) {
+        webViews[tabId]?.evaluateJavascript(
+            "(function(){try{var p=document.getElementById('movie_player');" +
+                "if(p&&p.playVideo){p.playVideo();return;}}catch(e){}" +
+                "var v=document.querySelector('video');" +
+                "if(v){var r=v.play();if(r&&r.catch)r.catch(function(){" +
+                "var b=document.querySelector('.ytp-play-button,.ytm-play-button');" +
+                "if(b)b.click();});}})()",
+            null
+        )
+    }
+
+    /** Aksi Pause/Play/Stop dari notifikasi + MediaSession status bar. */
+    private fun handlePlaybackControl(action: String) {
+        when (action) {
+            PlaybackService.ACTION_PAUSE -> {
+                ytSuppressPollUntil = System.currentTimeMillis() + 4000
+                ytPausedByUser = true
+                for (tabId in playingYtTabs.toList()) pauseYouTubeTab(tabId)
+                // Tab terakhir yang bunyi diingat untuk tombol Play.
+                if (lastYtTabId == null) lastYtTabId = playingYtTabs.firstOrNull()
+                playingYtTabs.clear()
+                updatePlaybackService()
+            }
+            PlaybackService.ACTION_PLAY -> {
+                ytSuppressPollUntil = 0L
+                ytPausedByUser = false
+                val tabId = lastYtTabId?.takeIf { webViews.containsKey(it) }
+                    ?: webViews.entries
+                        .firstOrNull { isYouTubeUrl(it.value.url ?: "") }?.key
+                if (tabId != null) {
+                    lastYtTabId = tabId
+                    playingYtTabs += tabId
+                    playYouTubeTab(tabId)
+                }
+                updatePlaybackService()
+            }
+            PlaybackService.ACTION_STOP -> {
+                ytSuppressPollUntil = System.currentTimeMillis() + 4000
+                ytPausedByUser = false
+                for (tabId in playingYtTabs.toList()) pauseYouTubeTab(tabId)
+                lastYtTabId?.let { pauseYouTubeTab(it) }
+                playingYtTabs.clear()
+                updatePlaybackService()
+            }
+        }
+    }
+
     private fun updatePlaybackService() {
         val intent = Intent(this, PlaybackService::class.java)
-        if (playingYtTabs.isNotEmpty()) {
+        if (playingYtTabs.isNotEmpty() || ytPausedByUser) {
             if (Build.VERSION.SDK_INT >= 33 && !askedNotificationPermission &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
                 PackageManager.PERMISSION_GRANTED
@@ -368,9 +443,14 @@ class MainActivity : AppCompatActivity() {
                 askedNotificationPermission = true
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 77)
             }
+            val titleTabId = playingYtTabs.firstOrNull() ?: lastYtTabId
             val title = cards.flatMap { it.tabs }
-                .firstOrNull { it.id in playingYtTabs }?.title
+                .firstOrNull { it.id == titleTabId }?.title
             intent.putExtra(PlaybackService.EXTRA_TITLE, title)
+            intent.putExtra(
+                PlaybackService.EXTRA_PLAYING,
+                playingYtTabs.isNotEmpty() && !ytPausedByUser
+            )
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     startForegroundService(intent)
@@ -1638,6 +1718,7 @@ class MainActivity : AppCompatActivity() {
         // Bridge unduhan blob:/data:. Tanpa token sesi aktif (dibuat hanya
         // saat pengguna menekan unduh) semua panggilan bridge ditolak.
         wv.addJavascriptInterface(BlobDownloadBridge(), "CardBrowserDownload")
+        registerBlobDownloadHook(wv)
         if (adBlockEnabled) registerYtAdblock(tab.id, wv)
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
@@ -1670,6 +1751,11 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                // Cadangan hook blob bila document-start tidak didukung:
+                // dipasang sedini mungkin di tiap halaman baru.
+                if (view != null && (url?.startsWith("http") == true)) {
+                    view.evaluateJavascript(BLOB_DOWNLOAD_HOOK_JS, null)
+                }
                 if (view != null && isMuseUrl(url ?: "")) injectMuseKeepAlive(view)
                 // Cadangan bila document-start script tidak didukung WebView.
                 if (view != null && adBlockEnabled && isYouTubeUrl(url ?: "")) {
@@ -1805,7 +1891,7 @@ class MainActivity : AppCompatActivity() {
         wv.post { wv.requestFocus() }
     }
 
-    // ---------- Unduhan (http/https via DownloadManager, blob:/data: via bridge) ----------
+    // ---------- Unduhan metode Takome (http sendiri, blob/data via bridge) ----------
     private class BlobDownloadSession(
         val token: String,
         var fileName: String,
@@ -1820,8 +1906,8 @@ class MainActivity : AppCompatActivity() {
 
     /** Bridge hanya menerima data untuk token sesi yang dibuat
      *  DownloadListener saat pengguna menekan unduh. Token sekali pakai,
-     *  kedaluwarsa 3 menit, nama berkas & tujuan ditentukan aplikasi
-     *  (bukan halaman), ukuran dibatasi 128 MB. */
+     *  kedaluwarsa 10 menit, nama berkas & tujuan ditentukan aplikasi
+     *  (bukan halaman), ukuran dibatasi 256 MB. */
     // Harus publik: WebView memanggil metode bridge lewat refleksi.
     inner class BlobDownloadBridge {
         @JavascriptInterface
@@ -1842,7 +1928,7 @@ class MainActivity : AppCompatActivity() {
                 val bytes = Base64.decode(base64, Base64.DEFAULT)
                 synchronized(session) {
                     if (session.done) return false
-                    if (session.bytes + bytes.size > 128L * 1024 * 1024) {
+                    if (session.bytes + bytes.size > 256L * 1024 * 1024) {
                         failBlobDownload(session, "berkas terlalu besar")
                         return false
                     }
@@ -1871,7 +1957,7 @@ class MainActivity : AppCompatActivity() {
     private fun sessionFor(token: String?): BlobDownloadSession? {
         if (token.isNullOrBlank()) return null
         val session = synchronized(blobDownloads) { blobDownloads[token] } ?: return null
-        if (System.currentTimeMillis() - session.createdAt > 3 * 60 * 1000L) {
+        if (System.currentTimeMillis() - session.createdAt > 10 * 60 * 1000L) {
             failBlobDownload(session, "sesi unduhan kedaluwarsa")
             return null
         }
@@ -1922,48 +2008,234 @@ class MainActivity : AppCompatActivity() {
         contentDisposition: String?, mimeType: String?
     ) {
         val fileName = downloadFileName(url, contentDisposition, mimeType)
-        if (url.startsWith("blob:") || url.startsWith("data:")) {
-            startBlobDownload(wv, url, fileName, mimeType)
-            return
-        }
-        try {
-            val request = DownloadManager.Request(Uri.parse(url)).apply {
-                setMimeType(mimeType)
-                addRequestHeader("User-Agent", userAgent ?: "")
-                profileCookieManager(card)?.getCookie(url)?.let {
-                    addRequestHeader("Cookie", it)
-                }
-                setTitle(fileName)
-                setDescription("Mengunduh berkas")
-                setNotificationVisibility(
-                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                )
-                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
-            }
-            val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            manager.enqueue(request)
-            Toast.makeText(this, "Unduhan dimulai: $fileName", Toast.LENGTH_SHORT).show()
-        } catch (_: Exception) {
-            try {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-            } catch (_: Exception) {
-                Toast.makeText(this, "Unduhan tidak bisa dimulai.", Toast.LENGTH_SHORT).show()
-            }
+        when {
+            url.startsWith("blob:", ignoreCase = true) ->
+                startBlobDownload(wv, url, fileName, mimeType)
+            url.startsWith("data:", ignoreCase = true) ->
+                startDataDownload(url, fileName, mimeType)
+            url.startsWith("http://", ignoreCase = true) ||
+                url.startsWith("https://", ignoreCase = true) ->
+                startHttpDownload(card, wv, url, fileName, userAgent, mimeType)
+            else -> Toast.makeText(
+                this, "Unduhan gagal: protokol tautan tidak didukung.",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
-    /** blob:/data: hanya hidup di konteks halaman, jadi isinya diambil
-     *  dari WebView itu sendiri lalu dikirim per potongan ke bridge. */
+    private fun shortFileName(name: String): String =
+        if (name.length <= 42) name else name.take(20) + "…" + name.takeLast(18)
+
+    private fun downloadFailedToast(fileName: String, reason: String) {
+        runOnUiThread {
+            Toast.makeText(
+                this,
+                "Unduhan gagal: $reason (${shortFileName(fileName)})",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun downloadSavedToast(savedName: String) {
+        runOnUiThread {
+            Toast.makeText(
+                this, "Tersimpan di Download: ${shortFileName(savedName)}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun resolveDownloadMime(fileName: String, declared: String?): String {
+        val clean = declared?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        if (clean.isNotBlank() && clean != "application/octet-stream") return clean
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        if (ext.isNotBlank()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
+        }
+        return clean.ifBlank { "application/octet-stream" }
+    }
+
+    /** Host sama atau induk/subdomain satu sama lain. Cookie + Referer
+     *  hanya dikirim ke host yang terkait dengan URL awal/halaman,
+     *  supaya sesi tidak bocor ke domain lain saat redirect. */
+    private fun hostsRelated(a: String?, b: String?): Boolean {
+        val x = a?.lowercase()?.trim().orEmpty()
+        val y = b?.lowercase()?.trim().orEmpty()
+        if (x.isBlank() || y.isBlank()) return false
+        return x == y || x.endsWith(".$y") || y.endsWith(".$x")
+    }
+
+    /** Unduhan http/https cara Takome: HttpURLConnection sendiri, redirect
+     *  diikuti manual maks 10 hop, cookie profil + Referer + User-Agent
+     *  dikirim (hanya ke host terkait), nama berkas dari
+     *  Content-Disposition server, isi di-stream ke folder Download.
+     *  DownloadManager bawaan gampang gagal di URL ber-auth/redirect. */
+    private fun startHttpDownload(
+        card: CardState, wv: WebView, rawUrl: String, initialName: String,
+        userAgent: String?, declaredMime: String?
+    ) {
+        Toast.makeText(
+            this, "Mengunduh: ${shortFileName(initialName)}", Toast.LENGTH_SHORT
+        ).show()
+        val referer = wv.url?.takeIf { it.startsWith("http") }
+        val ua = userAgent?.takeIf { it.isNotBlank() } ?: wv.settings.userAgentString
+        val cookieManager = cookieManagerFor(card)
+        Thread {
+            var conn: HttpURLConnection? = null
+            try {
+                val initialHost = hostOf(rawUrl)
+                var current = URL(rawUrl)
+                var response: HttpURLConnection? = null
+                for (hop in 0 until 10) {
+                    val scheme = current.protocol.lowercase()
+                    if (scheme != "http" && scheme != "https") {
+                        throw IllegalArgumentException("protokol redirect tidak didukung")
+                    }
+                    val connection = (current.openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 20_000
+                        readTimeout = 60_000
+                        requestMethod = "GET"
+                        instanceFollowRedirects = false
+                        if (!ua.isNullOrBlank()) setRequestProperty("User-Agent", ua)
+                        if (hostsRelated(initialHost, current.host)) {
+                            cookieManager?.getCookie(current.toString())
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { setRequestProperty("Cookie", it) }
+                            if (!referer.isNullOrBlank() &&
+                                hostsRelated(hostOf(referer), current.host)
+                            ) {
+                                setRequestProperty("Referer", referer)
+                            }
+                        }
+                    }
+                    conn = connection
+                    val code = connection.responseCode
+                    if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                        code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                        code == HttpURLConnection.HTTP_SEE_OTHER ||
+                        code == 307 || code == 308
+                    ) {
+                        val loc = connection.getHeaderField("Location")
+                        connection.disconnect()
+                        conn = null
+                        if (loc.isNullOrBlank()) {
+                            throw IllegalStateException("redirect tanpa alamat tujuan")
+                        }
+                        current = URL(current, loc)
+                        continue
+                    }
+                    response = connection
+                    break
+                }
+                val resp = response
+                    ?: throw IllegalStateException("redirect terlalu banyak")
+                val status = resp.responseCode
+                if (status !in 200..299) {
+                    throw IllegalStateException("server menjawab HTTP $status")
+                }
+                val serverCd = resp.getHeaderField("Content-Disposition")
+                val serverMime = resp.contentType ?: declaredMime
+                val finalName = downloadFileName(
+                    current.toString(), serverCd, serverMime
+                ).let { if (isGenericFileName(it)) initialName else it }
+                val finalMime = resolveDownloadMime(finalName, serverMime)
+                val saved = resp.inputStream.use { input ->
+                    saveToDownloads(finalName, finalMime) { out ->
+                        val buf = ByteArray(64 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > 256L * 1024 * 1024) {
+                                throw IllegalStateException(
+                                    "berkas melebihi batas 256 MB"
+                                )
+                            }
+                            out.write(buf, 0, n)
+                        }
+                        out.flush()
+                    }
+                }
+                if (saved != null) downloadSavedToast(saved)
+                else downloadFailedToast(finalName, "gagal disimpan ke folder Download")
+            } catch (e: Exception) {
+                downloadFailedToast(
+                    initialName, e.message?.takeIf { it.isNotBlank() }
+                        ?: "jaringan gagal"
+                )
+            } finally {
+                try { conn?.disconnect() } catch (_: Exception) {}
+            }
+        }.start()
+    }
+
+    /** data: di-decode langsung di aplikasi (cara Takome), bukan fetch. */
+    private fun startDataDownload(url: String, fileName: String, mimeType: String?) {
+        val comma = url.indexOf(',')
+        if (comma <= 5) {
+            downloadFailedToast(fileName, "tautan data tidak valid")
+            return
+        }
+        val meta = url.substring(5, comma)
+        val payload = url.substring(comma + 1)
+        val isBase64 = meta.split(';').any { it.trim().equals("base64", true) }
+        val dataMime = meta.substringBefore(';').trim()
+            .ifBlank { mimeType ?: "application/octet-stream" }
+        Toast.makeText(
+            this, "Mengunduh: ${shortFileName(fileName)}", Toast.LENGTH_SHORT
+        ).show()
+        Thread {
+            try {
+                val bytes = if (isBase64) {
+                    Base64.decode(payload, Base64.DEFAULT)
+                } else {
+                    java.net.URLDecoder.decode(payload, "UTF-8")
+                        .toByteArray(Charsets.UTF_8)
+                }
+                if (bytes.size > 256 * 1024 * 1024) {
+                    throw IllegalStateException("berkas melebihi batas 256 MB")
+                }
+                val saved = saveToDownloads(
+                    fileName, resolveDownloadMime(fileName, dataMime)
+                ) { out -> out.write(bytes) }
+                if (saved != null) downloadSavedToast(saved)
+                else downloadFailedToast(fileName, "gagal disimpan ke folder Download")
+            } catch (e: Exception) {
+                downloadFailedToast(
+                    fileName, e.message?.takeIf { it.isNotBlank() }
+                        ?: "data gagal dibaca"
+                )
+            }
+        }.start()
+    }
+
+    /** Pasang hook blob sejak document-start di semua origin (cara
+     *  Takome). Tanpa ini, blob URL yang sudah di-revoke halaman sesudah
+     *  klik unduh tidak bisa lagi di-fetch — penyebab PNG Muse gagal. */
+    private fun registerBlobDownloadHook(wv: WebView) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            return
+        }
+        try {
+            WebViewCompat.addDocumentStartJavaScript(
+                wv, BLOB_DOWNLOAD_HOOK_JS, setOf("*")
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    /** blob: diambil dari objek Blob asli yang disimpan hook document-
+     *  start; fetch(blobUrl) hanya cadangan bila hook belum terpasang. */
     private fun startBlobDownload(
         wv: WebView, url: String, fileName: String, mimeType: String?
     ) {
-        // Bersihkan sesi lama yang kedaluwarsa.
         synchronized(blobDownloads) {
             blobDownloads.values
-                .filter { System.currentTimeMillis() - it.createdAt > 3 * 60 * 1000L }
+                .filter { System.currentTimeMillis() - it.createdAt > 10 * 60 * 1000L }
                 .forEach { it.tempFile.delete() }
             blobDownloads.entries.removeAll {
-                System.currentTimeMillis() - it.value.createdAt > 3 * 60 * 1000L
+                System.currentTimeMillis() - it.value.createdAt > 10 * 60 * 1000L
             }
         }
         val token = UUID.randomUUID().toString()
@@ -1971,7 +2243,9 @@ class MainActivity : AppCompatActivity() {
         try { temp.createNewFile() } catch (_: Exception) {}
         val session = BlobDownloadSession(token, fileName, mimeType, temp)
         synchronized(blobDownloads) { blobDownloads[token] = session }
-        Toast.makeText(this, "Mengunduh: $fileName", Toast.LENGTH_SHORT).show()
+        Toast.makeText(
+            this, "Mengunduh: ${shortFileName(fileName)}", Toast.LENGTH_SHORT
+        ).show()
         val jsUrl = JSONObject.quote(url)
         val jsToken = JSONObject.quote(token)
         val script = """
@@ -1979,35 +2253,46 @@ class MainActivity : AppCompatActivity() {
               var token = $jsToken, url = $jsUrl;
               var bridge = window.CardBrowserDownload;
               if (!bridge) return;
-              try {
-                var anchors = document.querySelectorAll('a[download]');
-                for (var i = 0; i < anchors.length; i++) {
-                  if (anchors[i].href === url && anchors[i].download) {
-                    bridge.suggestName(token, anchors[i].download);
-                    break;
-                  }
-                }
-              } catch (e) {}
               function fail(msg){ try { bridge.finish(token, false, '', String(msg)); } catch (e) {} }
-              fetch(url).then(function(resp){ return resp.blob(); }).then(function(blob){
-                return blob.arrayBuffer().then(function(buf){
-                  var bytes = new Uint8Array(buf);
-                  var CHUNK = 262144;
-                  for (var off = 0; off < bytes.length; off += CHUNK) {
-                    var part = bytes.subarray(off, Math.min(off + CHUNK, bytes.length));
+              (async function(){
+                try {
+                  var pending = window.__cbBlobDownloads;
+                  var request = pending ? pending.get(url) : null;
+                  if (pending) pending.delete(url);
+                  if (request && request.name) {
+                    try { bridge.suggestName(token, request.name); } catch (e) {}
+                  }
+                  var blob = request ? request.blob : null;
+                  if (!blob) {
+                    var resp = await fetch(url);
+                    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                    blob = await resp.blob();
+                  }
+                  if (blob.size > 256 * 1024 * 1024) {
+                    throw new Error('berkas melebihi batas 256 MB');
+                  }
+                  var CHUNK = 384 * 1024;
+                  var offset = 0;
+                  while (offset < blob.size) {
+                    var slice = blob.slice(offset, offset + CHUNK);
+                    var buf = await slice.arrayBuffer();
+                    var bytes = new Uint8Array(buf);
                     var bin = '';
-                    for (var j = 0; j < part.length; j += 32768) {
+                    for (var j = 0; j < bytes.length; j += 32768) {
                       bin += String.fromCharCode.apply(
-                        null, part.subarray(j, Math.min(j + 32768, part.length)));
+                        null, bytes.subarray(j, Math.min(j + 32768, bytes.length)));
                     }
                     if (!bridge.chunk(token, btoa(bin))) {
                       fail('potongan berkas ditolak aplikasi');
                       return;
                     }
+                    offset += CHUNK;
                   }
                   bridge.finish(token, true, blob.type || '', '');
-                });
-              }).catch(function(err){ fail(err && err.message ? err.message : err); });
+                } catch (err) {
+                  fail(err && err.message ? err.message : err);
+                }
+              })();
             })();
         """.trimIndent()
         wv.evaluateJavascript(script, null)
@@ -2026,63 +2311,78 @@ class MainActivity : AppCompatActivity() {
         if (session.done) return
         closeBlobSession(session)
         session.tempFile.delete()
-        runOnUiThread {
-            Toast.makeText(
-                this, "Unduhan gagal: ${session.fileName} ($reason)",
-                Toast.LENGTH_LONG
-            ).show()
-        }
+        downloadFailedToast(session.fileName, reason)
     }
 
     private fun finishBlobDownload(session: BlobDownloadSession) {
         if (session.done) return
         closeBlobSession(session)
         Thread {
-            val saved = saveToDownloads(session)
-            session.tempFile.delete()
-            runOnUiThread {
-                if (saved != null) {
-                    Toast.makeText(
-                        this, "Tersimpan di Download: $saved", Toast.LENGTH_LONG
-                    ).show()
-                } else {
-                    Toast.makeText(
-                        this, "Unduhan gagal disimpan: ${session.fileName}",
-                        Toast.LENGTH_LONG
-                    ).show()
+            val name = sanitizeFileName(session.fileName).ifBlank { "download.bin" }
+            val saved = try {
+                session.tempFile.inputStream().use { input ->
+                    saveToDownloads(
+                        name, resolveDownloadMime(name, session.mimeType)
+                    ) { out -> input.copyTo(out) }
                 }
+            } catch (_: Exception) {
+                null
             }
+            session.tempFile.delete()
+            if (saved != null) downloadSavedToast(saved)
+            else downloadFailedToast(name, "gagal disimpan ke folder Download")
         }.start()
     }
 
-    /** Simpan ke folder Download publik. Android 10+ lewat MediaStore
-     *  (tanpa izin penyimpanan); versi lama coba folder publik, lalu
-     *  folder unduhan khusus aplikasi sebagai cadangan. */
-    private fun saveToDownloads(session: BlobDownloadSession): String? {
-        val name = sanitizeFileName(session.fileName).ifBlank { "download.bin" }
-        val ext = name.substringAfterLast('.', "").lowercase()
-        val mime = session.mimeType?.takeIf { it.isNotBlank() }
-            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
-            ?: "application/octet-stream"
+    /** Simpan streaming ke folder Download publik (cara Takome
+     *  AndroidDownloads). Android 10+ lewat MediaStore IS_PENDING lalu
+     *  diterbitkan; nama akhir dibaca balik karena sistem bisa
+     *  menambahkan nomor bila nama sudah ada. Versi lama: folder publik
+     *  bila izin ada, selain itu folder unduhan aplikasi. */
+    private fun saveToDownloads(
+        rawName: String, mime: String, writer: (java.io.OutputStream) -> Unit
+    ): String? {
+        val name = sanitizeFileName(rawName).ifBlank { "download.bin" }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var uri: Uri? = null
             try {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, name)
                     put(MediaStore.Downloads.MIME_TYPE, mime)
-                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(
+                        MediaStore.Downloads.RELATIVE_PATH,
+                        Environment.DIRECTORY_DOWNLOADS + "/"
+                    )
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
-                val uri = contentResolver.insert(
-                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
-                ) ?: return null
-                contentResolver.openOutputStream(uri)?.use { out ->
-                    session.tempFile.inputStream().use { it.copyTo(out) }
-                } ?: return null
-                values.clear()
-                values.put(MediaStore.Downloads.IS_PENDING, 0)
-                contentResolver.update(uri, values, null, null)
-                return name
+                val collection = MediaStore.Downloads.getContentUri(
+                    MediaStore.VOLUME_EXTERNAL_PRIMARY
+                )
+                uri = contentResolver.insert(collection, values) ?: return null
+                contentResolver.openOutputStream(uri, "w")?.use(writer)
+                    ?: return null
+                val published = contentResolver.update(
+                    uri, ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }, null, null
+                )
+                if (published <= 0) return null
+                val actual = try {
+                    contentResolver.query(
+                        uri, arrayOf(OpenableColumns.DISPLAY_NAME),
+                        null, null, null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) cursor.getString(0) else null
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+                return actual?.takeIf { it.isNotBlank() } ?: name
             } catch (_: Exception) {
+                uri?.let {
+                    try { contentResolver.delete(it, null, null) }
+                    catch (_: Exception) {}
+                }
                 return null
             }
         }
@@ -2094,16 +2394,20 @@ class MainActivity : AppCompatActivity() {
             try {
                 if (dir == null) continue
                 dir.mkdirs()
+                val ext = name.substringAfterLast('.', "")
                 var target = File(dir, name)
                 var n = 1
-                while (target.exists()) {
+                while (!target.createNewFile()) {
                     val base = name.substringBeforeLast('.')
                     val suffix = if (ext.isNotBlank()) ".$ext" else ""
                     target = File(dir, "$base ($n)$suffix")
                     n++
                 }
-                session.tempFile.inputStream().use { input ->
-                    FileOutputStream(target).use { input.copyTo(it) }
+                try {
+                    FileOutputStream(target).use(writer)
+                } catch (e: Exception) {
+                    target.delete()
+                    throw e
                 }
                 return target.name
             } catch (_: Exception) {
@@ -3536,6 +3840,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (PlaybackService.controlListener === playbackControlListener) {
+            PlaybackService.controlListener = null
+        }
         approvalHandler.removeCallbacks(approvalPoll)
         ytHandler.removeCallbacks(ytPoll)
         if (ytServiceRunning) {
@@ -3551,6 +3858,63 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 }
+
+
+/** Hook blob cara Takome, dipasang sejak document-start: simpan objek
+ *  Blob asli dari URL.createObjectURL dan ingat nama file dari klik
+ *  anchor unduhan selama 15 detik, supaya unduhan tetap bisa diambil
+ *  walau halaman sudah me-revoke blob URL-nya sesudah klik. */
+private const val BLOB_DOWNLOAD_HOOK_JS = """
+    (() => {
+      try {
+        if (window !== window.top || window.__cbBlobDownloads) return;
+        const objectUrls = new Map();
+        const downloads = new Map();
+        window.__cbBlobDownloads = downloads;
+        const createObjectURL = URL.createObjectURL.bind(URL);
+        const revokeObjectURL = URL.revokeObjectURL.bind(URL);
+        URL.createObjectURL = (object) => {
+          const url = createObjectURL(object);
+          if (object instanceof Blob) objectUrls.set(url, object);
+          return url;
+        };
+        URL.revokeObjectURL = (url) => {
+          objectUrls.delete(String(url));
+          return revokeObjectURL(url);
+        };
+        const remember = (link) => {
+          const url = link && link.href;
+          if (!url || !url.startsWith('blob:')) return;
+          const expiresAt = Date.now() + 15000;
+          downloads.set(url, {
+            name: link.download || '',
+            blob: objectUrls.get(url),
+            expiresAt: expiresAt
+          });
+          setTimeout(() => {
+            const cur = downloads.get(url);
+            if (cur && cur.expiresAt === expiresAt) downloads.delete(url);
+          }, 15000);
+        };
+        const anchorClick = HTMLAnchorElement.prototype.click;
+        HTMLAnchorElement.prototype.click = function () {
+          remember(this);
+          return anchorClick.call(this);
+        };
+        document.addEventListener('click', (event) => {
+          const path = typeof event.composedPath === 'function'
+            ? event.composedPath() : null;
+          let link = path
+            ? path.find((el) => el instanceof HTMLAnchorElement && el.hasAttribute('href'))
+            : null;
+          if (!link && event.target && event.target.closest) {
+            link = event.target.closest('a[href]');
+          }
+          if (link instanceof HTMLAnchorElement) remember(link);
+        }, true);
+      } catch (_) {}
+    })();
+"""
 
 /** WebView yang tidak meneruskan sinyal "jendela disembunyikan" ke
  *  halaman YouTube (player tidak auto-pause di background) dan ke
