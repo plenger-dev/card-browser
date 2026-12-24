@@ -1,5 +1,6 @@
 package app.cardbrowser
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.app.Dialog
@@ -8,6 +9,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -18,6 +20,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
@@ -39,6 +42,7 @@ import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -60,9 +64,12 @@ import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.ByteArrayInputStream
 import java.io.FileOutputStream
 import java.net.URI
+import java.net.HttpURLConnection
 import java.net.URL
+import android.util.Base64
 import java.net.URLEncoder
 import java.util.UUID
 import kotlin.math.abs
@@ -144,6 +151,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private var adBlockEnabled = true
+    private val playingYtTabs = mutableSetOf<String>()
+    private var ytServiceRunning = false
+    private var askedNotificationPermission = false
+    private val ytHandler = Handler(Looper.getMainLooper())
+    private val ytPoll = object : Runnable {
+        override fun run() {
+            pollYouTubePlayback()
+            ytHandler.postDelayed(this, 2000)
+        }
+    }
     private var backButton: View? = null
     private var forwardButton: View? = null
     private var pendingAvatarCardId: String? = null
@@ -165,11 +183,21 @@ class MainActivity : AppCompatActivity() {
         pendingCameraUri = null
         deliverFileChooser(if (success && uri != null) listOf(uri) else emptyList())
     }
+    private val avatarDocPicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> onAvatarPicked(uri) }
     private val avatarPicker = registerForActivityResult(
         ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
+    ) { uri -> onAvatarPicked(uri) }
+
+    private fun onAvatarPicked(uri: Uri?) {
+        // pendingAvatarCardId disimpan persisten: proses bisa mati saat
+        // pemilih foto terbuka, dan pilihan king tidak boleh hilang.
+        val prefs = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
         val cardId = pendingAvatarCardId
+            ?: prefs.getString("pending_avatar_card", null)
         pendingAvatarCardId = null
+        prefs.edit().remove("pending_avatar_card").apply()
         if (uri != null && cardId != null) {
             val card = cards.firstOrNull { it.id == cardId }
             if (card != null) {
@@ -192,6 +220,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun launchAvatarPicker(card: CardState) {
+        pendingAvatarCardId = card.id
+        getSharedPreferences("card_browser", Context.MODE_PRIVATE).edit()
+            .putString("pending_avatar_card", card.id).commit()
+        try {
+            avatarPicker.launch(
+                PickVisualMediaRequest(
+                    ActivityResultContracts.PickVisualMedia.ImageOnly
+                )
+            )
+        } catch (_: Exception) {
+            // Sebagian HP tidak punya pemilih foto bawaan; jatuh ke dokumen.
+            try {
+                avatarDocPicker.launch(arrayOf("image/*"))
+            } catch (_: Exception) {
+                Toast.makeText(this, "Pemilih foto tidak tersedia di HP ini.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     private val multiProfileSupported: Boolean
         get() = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
 
@@ -200,7 +248,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        migrateAutoPresetV4()
+        migrateAutoPresetV5()
+        adBlockEnabled = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
+            .getBoolean("adblock_enabled", true)
         loadState()
         root = FrameLayout(this).apply { setBackgroundColor(bg) }
         setContentView(root)
@@ -210,6 +260,92 @@ class MainActivity : AppCompatActivity() {
         // saat pemilik sedang membuka akun lain.
         ensureBackgroundMuseTabs()
         startApprovalPolling()
+        ytHandler.postDelayed(ytPoll, 2000)
+    }
+
+    // ---------- Adblocker + YouTube tetap nyala ----------
+    private fun isYouTubeUrl(url: String): Boolean = AdBlocker.isYouTubeHost(hostOf(url))
+
+    private fun toggleAdBlock() {
+        adBlockEnabled = !adBlockEnabled
+        getSharedPreferences("card_browser", Context.MODE_PRIVATE)
+            .edit().putBoolean("adblock_enabled", adBlockEnabled).apply()
+        Toast.makeText(
+            this,
+            if (adBlockEnabled) "Adblocker nyala." else "Adblocker mati.",
+            Toast.LENGTH_SHORT
+        ).show()
+        webViews[currentTabId]?.reload()
+    }
+
+    /** Cek berkala tab YouTube mana yang sedang memutar; jaga foreground
+     *  service hanya selama ada yang playing, dan cegah dua audio YT
+     *  bunyi barengan (yang belakangan playing menang, yang lain di-pause). */
+    private fun pollYouTubePlayback() {
+        val ytTabs = webViews.entries.filter { isYouTubeUrl(it.value.url ?: "") }
+        if (ytTabs.isEmpty()) {
+            if (playingYtTabs.isNotEmpty()) {
+                playingYtTabs.clear()
+                updatePlaybackService()
+            }
+            return
+        }
+        for ((tabId, wv) in ytTabs) {
+            wv.evaluateJavascript(
+                "(function(){var v=document.querySelector('video');" +
+                    "return !!(v && !v.paused && !v.ended && v.readyState>2);})()"
+            ) { result ->
+                val playing = result == "true"
+                val wasPlaying = tabId in playingYtTabs
+                if (playing && !wasPlaying) {
+                    // Audio YT lain yang sedang bunyi di-pause supaya tidak dobel.
+                    for (otherId in playingYtTabs.toList()) {
+                        if (otherId != tabId) {
+                            webViews[otherId]?.evaluateJavascript(
+                                "document.querySelectorAll('video').forEach(function(v){v.pause();});",
+                                null
+                            )
+                            playingYtTabs.remove(otherId)
+                        }
+                    }
+                    playingYtTabs += tabId
+                    updatePlaybackService()
+                } else if (!playing && wasPlaying) {
+                    playingYtTabs.remove(tabId)
+                    updatePlaybackService()
+                }
+            }
+        }
+    }
+
+    private fun updatePlaybackService() {
+        val intent = Intent(this, PlaybackService::class.java)
+        if (playingYtTabs.isNotEmpty()) {
+            if (Build.VERSION.SDK_INT >= 33 && !askedNotificationPermission &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                askedNotificationPermission = true
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 77)
+            }
+            val title = cards.flatMap { it.tabs }
+                .firstOrNull { it.id in playingYtTabs }?.title
+            intent.putExtra(PlaybackService.EXTRA_TITLE, title)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(intent)
+                } else {
+                    startService(intent)
+                }
+                ytServiceRunning = true
+            } catch (_: Exception) {
+                // Service gagal start (mis. aplikasi sudah di-background):
+                // pemutaran di dalam aplikasi tetap jalan seperti biasa.
+            }
+        } else if (ytServiceRunning) {
+            stopService(intent)
+            ytServiceRunning = false
+        }
     }
 
     // ---------- Penyimpanan card/tab ----------
@@ -520,6 +656,12 @@ class MainActivity : AppCompatActivity() {
                 true
             }
         }
+        // Tekan lama di mana pun pada tile (ikon/label) membuka menu yang
+        // sama; sebelumnya hanya ikon kecilnya, gampang meleset ke card.
+        wrap.setOnLongClickListener {
+            if (isMuseTab) showMuseTabMenu(card, tab) else confirmCloseTab(card, tab)
+            true
+        }
         wrap.addView(icon)
         if (showLabel) {
             wrap.addView(label(shortTitle(tab), 10f, textMuted).apply {
@@ -586,14 +728,7 @@ class MainActivity : AppCompatActivity() {
                         saveState(durable = true)
                         refreshCurrentUi()
                     }
-                    else -> {
-                        pendingAvatarCardId = card.id
-                        avatarPicker.launch(
-                            PickVisualMediaRequest(
-                                ActivityResultContracts.PickVisualMedia.ImageOnly
-                            )
-                        )
-                    }
+                    else -> launchAvatarPicker(card)
                 }
             }
             .show()
@@ -1208,6 +1343,9 @@ class MainActivity : AppCompatActivity() {
         row("⛶", if (tab?.desktopMode == true) "Mode desktop ✓" else "Mode desktop") {
             if (tab != null) toggleDesktopMode(card, tab)
         }
+        row("🛡", if (adBlockEnabled) "Adblocker ✓" else "Adblocker mati") {
+            toggleAdBlock()
+        }
         dialog.setContentView(sheet)
         dialog.setCanceledOnTouchOutside(true)
         dialog.window?.apply {
@@ -1432,7 +1570,7 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureWebView(card: CardState, tab: TabState): WebView {
         webViews[tab.id]?.let { return it }
-        val wv = WebView(this)
+        val wv = KeepAliveWebView(this)
         // Profil card dipasang sebelum halaman apa pun dimuat.
         ProfileStore.getInstance().getOrCreateProfile("card_${card.id}")
         WebViewCompat.setProfile(wv, "card_${card.id}")
@@ -1472,10 +1610,29 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            override fun shouldInterceptRequest(
+                view: WebView?, request: WebResourceRequest?
+            ): WebResourceResponse? {
+                if (adBlockEnabled && request != null &&
+                    AdBlocker.shouldBlock(request.url, request.isForMainFrame)
+                ) {
+                    return WebResourceResponse(
+                        "text/plain", "utf-8", ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 onWebViewNavigated(card, tab, view, url)
                 if (view != null && isMuseUrl(url ?: "")) injectEnterNewline(view)
+                if (view != null && adBlockEnabled) {
+                    view.evaluateJavascript(AdBlocker.cosmeticJs, null)
+                }
+                if (view != null && isYouTubeUrl(url ?: "")) {
+                    view.evaluateJavascript(AdBlocker.youtubeKeepAliveJs, null)
+                }
                 cookieManager.flush()
             }
 
@@ -1834,7 +1991,12 @@ class MainActivity : AppCompatActivity() {
             for (tab in card.tabs) {
                 if (tab.id == currentTabId) continue
                 val wv = webViews[tab.id] ?: continue
-                if (!isMuseUrl(wv.url ?: tab.url)) continue
+                // Tab Muse diparkir untuk pemindaian kartu izin; tab
+                // YouTube diparkir (tetap terlihat bagi halaman, alpha 0)
+                // supaya video/musiknya tidak pause saat pindah tab.
+                if (!isMuseUrl(wv.url ?: tab.url) &&
+                    !isYouTubeUrl(wv.url ?: tab.url)
+                ) continue
                 (wv.parent as? ViewGroup)?.removeView(wv)
                 wv.clearFocus()
                 wv.alpha = 0f
@@ -2043,6 +2205,12 @@ class MainActivity : AppCompatActivity() {
 
     // Coba kenali avatar profil Muse di halaman akun ini. Bila pemilik
     // sudah memilih avatar manual, hasil deteksi tidak menimpanya.
+    // Cara lama terlalu ketat (wajib kata "avatar" + unduh tanpa sesi),
+    // jadi avatar tidak pernah muncul di dashboard. Sekarang: kandidat
+    // gambar persegi kecil di area header dinilai longgar, digambar ke
+    // canvas di halaman itu sendiri (membawa sesi login), dan hasilnya
+    // dikirim sebagai data URL. Bila canvas ditolak (CORS), unduh ulang
+    // dengan cookie + user-agent WebView.
     private fun maybeDetectAvatar(card: CardState, tab: TabState, wv: WebView) {
         if (card.avatarManual) return
         val now = System.currentTimeMillis()
@@ -2050,49 +2218,97 @@ class MainActivity : AppCompatActivity() {
         lastAvatarCheckAt[tab.id] = now
         val script = """
             (function(){
-              var imgs = Array.prototype.slice.call(document.images || []);
               var best = null, bestScore = 0;
-              imgs.forEach(function(img){
-                var src = img.currentSrc || img.src || '';
-                if(src.indexOf('https://') !== 0) return;
-                var r = img.getBoundingClientRect();
-                if(r.width < 20 || r.width > 140 || r.height < 20 || r.height > 140) return;
-                if(Math.abs(r.width - r.height) > 12) return;
-                var hint = ((img.alt || '') + ' ' + (img.className || '') + ' ' + src).toLowerCase();
+              function consider(img, src, r, hint){
+                if(!src) return;
+                if(r.width < 18 || r.width > 180 || r.height < 18 || r.height > 180) return;
+                if(Math.abs(r.width - r.height) > 16) return;
                 var score = 0;
-                if(/avatar/.test(hint)) score += 5;
+                if(/avatar|headshot/.test(hint)) score += 5;
                 if(/profile|profil|account|akun/.test(hint)) score += 3;
-                if(img.naturalWidth >= 64) score += 1;
-                if(r.top < 220) score += 1;
-                if(score > bestScore){ bestScore = score; best = src; }
+                if(r.top >= 0 && r.top < 260) score += 3;
+                // Avatar akun biasanya di tengah atas header chat.
+                var cx = r.left + r.width / 2;
+                if(Math.abs(cx - window.innerWidth / 2) < 90 && r.top < 200) score += 3;
+                try {
+                  var br = getComputedStyle(img).borderRadius || '';
+                  if(br.indexOf('50%') >= 0 || parseFloat(br) >= r.width / 2 - 2) score += 2;
+                } catch(e) {}
+                if(img.naturalWidth >= 48) score += 1;
+                if(score > bestScore){ bestScore = score; best = {img: img, src: src}; }
+              }
+              Array.prototype.slice.call(document.images || []).forEach(function(img){
+                var src = img.currentSrc || img.src || '';
+                var hint = ((img.alt || '') + ' ' + (img.className || '') + ' ' +
+                  (img.getAttribute('aria-label') || '') + ' ' + src).toLowerCase();
+                var parent = img.closest ? img.closest('header,nav,button,a,[role=button]') : null;
+                if(parent) hint += ' ' + ((parent.getAttribute('aria-label') || '') + ' ' +
+                  (parent.className || '')).toLowerCase();
+                consider(img, src, img.getBoundingClientRect(), hint);
               });
-              return bestScore >= 5 ? best : '';
+              if(!best || bestScore < 4) return '';
+              var out = {src: best.src, data: ''};
+              try {
+                var c = document.createElement('canvas');
+                c.width = 256; c.height = 256;
+                var ctx = c.getContext('2d');
+                var iw = best.img.naturalWidth || 256, ih = best.img.naturalHeight || 256;
+                var side = Math.min(iw, ih);
+                ctx.drawImage(best.img, (iw - side) / 2, (ih - side) / 2, side, side, 0, 0, 256, 256);
+                out.data = c.toDataURL('image/png');
+              } catch(e) { out.data = ''; }
+              return JSON.stringify(out);
             })()
         """.trimIndent()
         wv.evaluateJavascript(script) { result ->
-            val src = result?.trim()?.trim('"')?.replace("\\/", "/").orEmpty()
-            if (src.isBlank() || src == "null" || src == card.avatarSource) {
-                return@evaluateJavascript
-            }
-            Thread {
-                try {
-                    val bmp = URL(src).openStream().use { BitmapFactory.decodeStream(it) }
-                    if (bmp != null) {
-                        runOnUiThread {
-                            val hadAvatar = card.avatarPath.isNotBlank()
-                            if (!card.avatarManual && saveAvatarBitmap(card, bmp)) {
-                                card.avatarSource = src
-                                saveState(durable = true)
-                                // Jangan ganggu ketikan: segarkan tampilan
-                                // hanya saat avatar pertama kali muncul.
-                                if (!hadAvatar) refreshCurrentUi()
+            try {
+                val inner = JSONObject("{\"v\":$result}").optString("v")
+                if (inner.isBlank()) return@evaluateJavascript
+                val obj = JSONObject(inner)
+                val src = obj.optString("src")
+                val data = obj.optString("data")
+                if (src.isNotBlank() && src == card.avatarSource &&
+                    card.avatarPath.isNotBlank()
+                ) return@evaluateJavascript
+                Thread {
+                    var bmp: Bitmap? = null
+                    if (data.startsWith("data:image")) {
+                        try {
+                            val bytes = Base64.decode(
+                                data.substringAfter(","), Base64.DEFAULT
+                            )
+                            bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        } catch (_: Exception) {}
+                    }
+                    if (bmp == null && src.startsWith("https://")) {
+                        try {
+                            val conn = URL(src).openConnection() as HttpURLConnection
+                            conn.connectTimeout = 8000
+                            conn.readTimeout = 8000
+                            conn.setRequestProperty(
+                                "User-Agent", wv.settings.userAgentString ?: ""
+                            )
+                            CookieManager.getInstance().getCookie(src)?.let {
+                                conn.setRequestProperty("Cookie", it)
                             }
+                            conn.inputStream.use {
+                                bmp = BitmapFactory.decodeStream(it)
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    val found = bmp ?: return@Thread
+                    runOnUiThread {
+                        if (!card.avatarManual && saveAvatarBitmap(card, found)) {
+                            card.avatarSource = src
+                            saveState(durable = true)
+                            // Dashboard/header langsung memakai avatar baru.
+                            refreshCurrentUi()
                         }
                     }
-                } catch (_: Exception) {
-                    // Avatar gagal diunduh; ikon M tetap dipakai.
-                }
-            }.start()
+                }.start()
+            } catch (_: Exception) {
+                // Avatar gagal dikenali; ikon M tetap dipakai.
+            }
         }
     }
 
@@ -2157,17 +2373,22 @@ class MainActivity : AppCompatActivity() {
     private fun autoPrefs() = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
 
     /**
-     * Preset pemilik v4 (sekali jalan): auto-approval SELALU IZINKAN
-     * tanpa batas waktu, dengan cadangan SETUJUI SEKALI untuk kartu
-     * izin yang tidak punya tombol selalu-izinkan (jenis kartu izin
-     * banyak; tanpa cadangan kartu seperti itu terlewat). Kunci
-     * v2/v3 ditandai selesai supaya preset lama tidak bisa menimpa.
-     * Kartu pembayaran tetap manual. Sesudah migrasi ini, pilihan
+     * Preset pemilik v5 (sekali jalan, penanda baru): auto-approval
+     * SELALU IZINKAN tanpa batas waktu, dengan cadangan SETUJUI
+     * SEKALI untuk kartu izin yang tidak punya tombol
+     * selalu-izinkan (mis. kartu izin GitHub yang cuma punya
+     * "Setujui sekali / Tolak" — tanpa cadangan kartu seperti itu
+     * nyangkut menunggu, kejadian nyata 2026-12-25). Penanda v5
+     * sengaja baru supaya instalasi lama yang cadangannya mati
+     * (preset v3 / centang terlepas) ikut diperbaiki sekali saat
+     * update, tanpa pemilik utak-atik panel. Kunci v2-v4 ditandai
+     * selesai supaya preset lama tidak bisa menimpa. Kartu
+     * pembayaran tetap manual. Sesudah migrasi ini, pilihan
      * pemilik di panel dihormati apa adanya.
      */
-    private fun migrateAutoPresetV4() {
+    private fun migrateAutoPresetV5() {
         val prefs = autoPrefs()
-        if (prefs.getBoolean("auto_preset_v4", false)) return
+        if (prefs.getBoolean("auto_preset_v5", false)) return
         prefs.edit()
             .putLong("auto_until", Long.MAX_VALUE)
             .putBoolean("auto_always", true)
@@ -2176,6 +2397,7 @@ class MainActivity : AppCompatActivity() {
             .putBoolean("auto_preset_v2", true)
             .putBoolean("auto_preset_v3", true)
             .putBoolean("auto_preset_v4", true)
+            .putBoolean("auto_preset_v5", true)
             .commit()
     }
 
@@ -2197,9 +2419,18 @@ class MainActivity : AppCompatActivity() {
         if (System.currentTimeMillis() > until) return
         for (card in pendingApprovals) {
             if (card.checkout && !prefs.getBoolean("auto_checkout", false)) continue
+            // Selalu izinkan dicari dulu. Bila kartu tidak punya
+            // tombol selalu, setujui sekali jadi cadangan: nyala
+            // bila dicentang, atau otomatis mengikuti mode
+            // "selalu izinkan terus tanpa batas" supaya kartu
+            // jenis itu tidak nyangkut hanya karena centang
+            // cadangan terlepas. Tolak tidak pernah diklik di
+            // sini, dan kartu pembayaran sudah disaring di atas.
+            val fallbackOnce = prefs.getBoolean("auto_once", false) ||
+                (prefs.getBoolean("auto_always", false) && until == Long.MAX_VALUE)
             val kind = when {
                 !card.checkout && prefs.getBoolean("auto_always", false) && card.hasScopedAlways -> "always"
-                prefs.getBoolean("auto_once", false) && card.hasAllowOnce -> "once"
+                fallbackOnce && card.hasAllowOnce -> "once"
                 else -> continue
             }
             val key = card.tabId + "|" + kind + "|" + card.title
@@ -2294,7 +2525,7 @@ class MainActivity : AppCompatActivity() {
             )
         }
         headTitles.addView(label(
-            if (card == null) "Izin Muse" else "Muse meaccenta izin",
+            if (card == null) "Izin Muse" else "Muse meminta izin",
             19f, textMain, bold = true
         ))
         headTitles.addView(
@@ -2610,6 +2841,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         approvalHandler.removeCallbacks(approvalPoll)
+        ytHandler.removeCallbacks(ytPoll)
+        if (ytServiceRunning) {
+            stopService(Intent(this, PlaybackService::class.java))
+            ytServiceRunning = false
+        }
         for (wv in webViews.values) {
             (wv.parent as? ViewGroup)?.removeView(wv)
             wv.stopLoading()
@@ -2617,6 +2853,30 @@ class MainActivity : AppCompatActivity() {
         }
         webViews.clear()
         super.onDestroy()
+    }
+}
+
+/** WebView yang tidak meneruskan sinyal "jendela disembunyikan" ke
+ *  halaman YouTube, supaya player tidak auto-pause saat aplikasi
+ *  di-background / layar mati. Tab lain berperilaku normal. */
+class KeepAliveWebView(context: Context) : WebView(context) {
+    private fun isYouTube(): Boolean {
+        val host = try {
+            URI(url ?: "").host?.lowercase() ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+        return AdBlocker.isYouTubeHost(host)
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        if (isYouTube() && visibility != View.VISIBLE) return
+        super.onWindowVisibilityChanged(visibility)
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        if (isYouTube() && visibility != View.VISIBLE) return
+        super.onVisibilityChanged(changedView, visibility)
     }
 }
 
