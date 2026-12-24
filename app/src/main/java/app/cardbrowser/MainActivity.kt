@@ -2378,7 +2378,10 @@ class MainActivity : AppCompatActivity() {
                 val name = nameInput.text.toString().trim()
                 val value = valueInput.text.toString()
                 val validName = name.isNotEmpty() &&
-                    name.all { it.isLetterOrDigit() || it in "!#$%&'*+-.^_`|~" }
+                    name.all {
+                        it.isLetterOrDigit() ||
+                            it in setOf('!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~')
+                    }
                 when {
                     !validName -> Toast.makeText(
                         this,
@@ -2423,7 +2426,7 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("Hapus cookie?")
             .setMessage(
-                "Cookie "$name" untuk ${hostOf(url)} akan dihapus dari " +
+                "Cookie '$name' untuk ${hostOf(url)} akan dihapus dari " +
                     "card ${card.name}. Situs bisa meminta login lagi."
             )
             .setPositiveButton("Hapus") { _, _ ->
