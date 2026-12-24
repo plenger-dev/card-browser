@@ -2113,7 +2113,7 @@ class MainActivity : AppCompatActivity() {
         val wv = webViews[tab.id]
         val url = wv?.url?.takeIf { it.startsWith("http") } ?: tab.url
         val header = if (url.startsWith("http")) {
-            profileCookieManager(card)?.getCookie(url)?.trim().orEmpty()
+            cookieManagerFor(card)?.getCookie(url)?.trim().orEmpty()
         } else ""
         val pairs = parseCookieHeader(header)
 
@@ -2175,7 +2175,7 @@ class MainActivity : AppCompatActivity() {
 
         val listScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(300)
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(240)
             ).apply { topMargin = dp(12) }
         }
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -2229,6 +2229,32 @@ class MainActivity : AppCompatActivity() {
                     ).apply { topMargin = dp(8) }
                 }
                 row.addView(valueView)
+                val actions = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(10) }
+                }
+                actions.addView(pillButton("✎ Edit") {
+                    showEditCookieDialog(card, url, name, value)
+                }.apply {
+                    textSize = 12f
+                    setPadding(dp(14), dp(8), dp(14), dp(8))
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                    ).apply { marginEnd = dp(8) }
+                })
+                actions.addView(pillButton("🗑 Hapus") {
+                    confirmDeleteCookie(card, url, name)
+                }.apply {
+                    textSize = 12f
+                    setPadding(dp(14), dp(8), dp(14), dp(8))
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                    )
+                })
+                row.addView(actions)
                 row.setOnClickListener {
                     val show = valueView.visibility != View.VISIBLE
                     valueView.visibility = if (show) View.VISIBLE else View.GONE
@@ -2260,9 +2286,211 @@ class MainActivity : AppCompatActivity() {
             ).apply { topMargin = dp(14) }
         })
 
+        sheet.addView(pillButton("↻ Muat ulang halaman") {
+            closeCookiePanel()
+            wv?.reload()
+            Toast.makeText(this, "Halaman dimuat ulang.", Toast.LENGTH_SHORT).show()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        })
+        if (pairs.isNotEmpty()) {
+            sheet.addView(pillButton("🗑 Hapus semua cookie situs ini") {
+                confirmDeleteAllCookies(card, url, pairs.map { it.first })
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10) }
+            })
+        }
+
         overlay.addView(sheet)
         cookiePanel = overlay
         frame.addView(overlay)
+    }
+
+    private fun cookieManagerFor(card: CardState): CookieManager? =
+        profileCookieManager(card) ?: CookieManager.getInstance()
+
+    private fun showEditCookieDialog(
+        card: CardState, url: String, oldName: String, oldValue: String
+    ) {
+        val pad = dp(20)
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, dp(8), pad, 0)
+        }
+        form.addView(label("Nama cookie", 12f, textMuted, bold = true))
+        val nameInput = EditText(this).apply {
+            setText(oldName)
+            setSingleLine(true)
+            setTextColor(textMain)
+            hint = "nama_cookie"
+        }
+        form.addView(nameInput)
+        form.addView(label("Nilai cookie", 12f, textMuted, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        })
+        val valueInput = EditText(this).apply {
+            setText(oldValue)
+            setTextColor(textMain)
+            hint = "nilai cookie"
+            minLines = 2
+            maxLines = 6
+        }
+        form.addView(valueInput)
+        form.addView(label(
+            "Disimpan untuk seluruh situs ini (Path=/) selama 1 tahun. " +
+                "Tekan Muat ulang halaman di panel untuk menerapkan ke situs.",
+            11f, textMuted
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        })
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Edit cookie")
+            .setView(form)
+            .setPositiveButton("Simpan", null)
+            .setNegativeButton("Batal", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val name = nameInput.text.toString().trim()
+                val value = valueInput.text.toString()
+                val validName = name.isNotEmpty() &&
+                    name.all { it.isLetterOrDigit() || it in "!#$%&'*+-.^_`|~" }
+                when {
+                    !validName -> Toast.makeText(
+                        this,
+                        "Nama cookie tidak boleh kosong dan tidak boleh " +
+                            "mengandung spasi, ; atau =.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    value.any { it == ';' || it.code < 32 } -> Toast.makeText(
+                        this,
+                        "Nilai cookie tidak boleh mengandung ; atau baris baru.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    else -> {
+                        val cm = cookieManagerFor(card)
+                        if (cm == null || !url.startsWith("http")) {
+                            Toast.makeText(
+                                this, "Cookie tidak bisa disimpan di tab ini.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            if (name != oldName) deleteCookieEverywhere(cm, url, oldName)
+                            cm.setCookie(
+                                url,
+                                "$name=$value; Path=/; Max-Age=31536000"
+                            )
+                            cm.flush()
+                            dialog.dismiss()
+                            Toast.makeText(
+                                this, "Cookie $name tersimpan.",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            showCookiePanel()
+                        }
+                    }
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun confirmDeleteCookie(card: CardState, url: String, name: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Hapus cookie?")
+            .setMessage(
+                "Cookie "$name" untuk ${hostOf(url)} akan dihapus dari " +
+                    "card ${card.name}. Situs bisa meminta login lagi."
+            )
+            .setPositiveButton("Hapus") { _, _ ->
+                val cm = cookieManagerFor(card)
+                if (cm != null) {
+                    deleteCookieEverywhere(cm, url, name)
+                    cm.flush()
+                }
+                Toast.makeText(this, "Cookie $name dihapus.", Toast.LENGTH_SHORT).show()
+                showCookiePanel()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun confirmDeleteAllCookies(
+        card: CardState, url: String, names: List<String>
+    ) {
+        AlertDialog.Builder(this)
+            .setTitle("Hapus semua cookie situs ini?")
+            .setMessage(
+                "${names.size} cookie untuk ${hostOf(url)} akan dihapus dari " +
+                    "card ${card.name}. Situs bisa meminta login lagi."
+            )
+            .setPositiveButton("Hapus semua") { _, _ ->
+                val cm = cookieManagerFor(card)
+                if (cm != null) {
+                    for (name in names) deleteCookieEverywhere(cm, url, name)
+                    cm.flush()
+                }
+                Toast.makeText(
+                    this,
+                    "${names.size} cookie ${hostOf(url)} dihapus.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                showCookiePanel()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    /** Hapus cookie di semua varian domain/path yang masuk akal.
+     *  getCookie tidak memberi atribut domain/path asli cookie, jadi
+     *  kedaluwarsa ditulis untuk host + domain induk dan path "/"
+     *  + path halaman saat ini beserta induknya. */
+    private fun deleteCookieEverywhere(cm: CookieManager, url: String, name: String) {
+        val host = hostOf(url)
+        if (host.isBlank()) return
+        val labels = host.split(".")
+        val domains = mutableListOf<String?>(null, host, ".$host")
+        for (i in 1 until labels.size - 1) {
+            val parent = labels.drop(i).joinToString(".")
+            domains += parent
+            domains += ".$parent"
+        }
+        val currentPath = try {
+            URI(url).path?.takeIf { it.isNotBlank() } ?: "/"
+        } catch (_: Exception) {
+            "/"
+        }
+        val paths = mutableSetOf("/", currentPath)
+        var p = currentPath
+        while (p.length > 1) {
+            p = p.substringBeforeLast('/', "")
+            if (p.isBlank()) break
+            paths += p
+            paths += "$p/"
+        }
+        for (domain in domains) {
+            for (path in paths) {
+                for (secure in listOf("", "; Secure")) {
+                    val domainAttr = if (domain == null) "" else "; Domain=$domain"
+                    cm.setCookie(
+                        url,
+                        "$name=; Max-Age=0; " +
+                            "Expires=Thu, 01 Jan 1970 00:00:00 GMT; " +
+                            "Path=$path$domainAttr$secure"
+                    )
+                }
+            }
+        }
     }
 
     // ---------- Perisai biru Muse: jalan pintas kartu izin ----------
