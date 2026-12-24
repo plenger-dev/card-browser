@@ -200,7 +200,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        migrateAutoPresetV3()
+        migrateAutoPresetV4()
         loadState()
         root = FrameLayout(this).apply { setBackgroundColor(bg) }
         setContentView(root)
@@ -2157,22 +2157,25 @@ class MainActivity : AppCompatActivity() {
     private fun autoPrefs() = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
 
     /**
-     * Preset pemilik v3 (sekali jalan): auto-approval SELALU IZINKAN
-     * tanpa batas waktu, menggantikan preset v2 (terus + setujui
-     * sekali). Kunci v2 ditandai selesai supaya tidak bisa menimpa.
+     * Preset pemilik v4 (sekali jalan): auto-approval SELALU IZINKAN
+     * tanpa batas waktu, dengan cadangan SETUJUI SEKALI untuk kartu
+     * izin yang tidak punya tombol selalu-izinkan (jenis kartu izin
+     * banyak; tanpa cadangan kartu seperti itu terlewat). Kunci
+     * v2/v3 ditandai selesai supaya preset lama tidak bisa menimpa.
      * Kartu pembayaran tetap manual. Sesudah migrasi ini, pilihan
      * pemilik di panel dihormati apa adanya.
      */
-    private fun migrateAutoPresetV3() {
+    private fun migrateAutoPresetV4() {
         val prefs = autoPrefs()
-        if (prefs.getBoolean("auto_preset_v3", false)) return
+        if (prefs.getBoolean("auto_preset_v4", false)) return
         prefs.edit()
             .putLong("auto_until", Long.MAX_VALUE)
             .putBoolean("auto_always", true)
-            .putBoolean("auto_once", false)
+            .putBoolean("auto_once", true)
             .putBoolean("auto_checkout", false)
             .putBoolean("auto_preset_v2", true)
             .putBoolean("auto_preset_v3", true)
+            .putBoolean("auto_preset_v4", true)
             .commit()
     }
 
@@ -2375,6 +2378,9 @@ class MainActivity : AppCompatActivity() {
             when {
                 active && !anyType ->
                     "Waktunya aktif, tapi belum ada jenis yang dicentang, jadi izin BELUM otomatis. Centang \"setujui sekali\" di bawah."
+                active && until == Long.MAX_VALUE && prefs.getBoolean("auto_always", false) &&
+                    prefs.getBoolean("auto_once", false) ->
+                    "Aktif terus tanpa batas waktu · selalu izinkan, cadangan setujui sekali, di semua akun/card Muse."
                 active && until == Long.MAX_VALUE && prefs.getBoolean("auto_always", false) ->
                     "Aktif terus tanpa batas waktu · selalu izinkan, di semua akun/card Muse."
                 active && until == Long.MAX_VALUE -> "Aktif terus sampai dimatikan, di semua akun/card Muse."
