@@ -30,13 +30,25 @@ jobs:
         with:
           gradle-version: "8.7"
 
-      - name: Rakit APK
-        run: gradle :app:assembleDebug --stacktrace
+      - name: Siapkan kunci tanda tangan release
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.p12"
+          test -s "$RUNNER_TEMP/release.p12"
+
+      - name: Rakit APK release
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release.p12
+          KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: gradle :app:assembleRelease --stacktrace
 
       - name: Siapkan berkas APK
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/card-browser.apk
+          cp app/build/outputs/apk/release/app-release.apk dist/card-browser.apk
           ls -lh dist/card-browser.apk
 
       - name: Terbitkan APK sebagai rilis
@@ -47,6 +59,6 @@ jobs:
             gh release upload v0.1.0 dist/card-browser.apk --clobber
           else
             gh release create v0.1.0 dist/card-browser.apk \
-              --title "Card Browser 0.1.0" \
-              --notes "Browser multi-profil pribadi: 3 card sesi terpisah, tab di dalam card, panel cookie lihat dan salin header."
+              --title "Card Browser" \
+              --notes "Browser multi-profil pribadi versi release."
           fi
