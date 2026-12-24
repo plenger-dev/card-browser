@@ -13,6 +13,9 @@ Browser Android multi-profil untuk pemakaian pribadi.
 - Tombol cookie kecil melayang di dalam halaman website membuka panel cookie tab itu:
   lihat daftar cookie dan salin cookie header saja.
 - Ikon aplikasi dan tema hijau zamrud-mint-emas mengikuti gambar pilihan pemilik.
+- Perisai biru kecil melayang di halaman Muse saat ada kartu izin menunggu;
+  tekan untuk melihat ringkasan lalu memilih setujui sekali, selalu izinkan
+  (bila ditawarkan kartu), atau tolak. Manual, tidak menyetujui sendiri.
 - Tanpa grup, proxy, spoof, atau fingerprint.
 
 Cookie header adalah kunci login. Jangan membagikannya ke siapa pun.

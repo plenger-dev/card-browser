@@ -7,12 +7,18 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.text.InputType
 import android.view.Gravity
@@ -69,6 +75,15 @@ data class CardState(
     fun activeTab(): TabState = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
 }
 
+data class ApprovalCard(
+    val index: Int,
+    val title: String,
+    val checkout: Boolean,
+    val hasAllowOnce: Boolean,
+    val hasScopedAlways: Boolean,
+    val hasDeny: Boolean
+)
+
 class MainActivity : AppCompatActivity() {
 
     private val bg = Color.parseColor("#0D1715")
@@ -90,6 +105,18 @@ class MainActivity : AppCompatActivity() {
     private var tabStrip: LinearLayout? = null
     private var progressBar: ProgressBar? = null
     private var cookiePanel: View? = null
+    private var shieldButton: View? = null
+    private var shieldBadge: TextView? = null
+    private var approvalPanel: View? = null
+    private var pendingApprovals: List<ApprovalCard> = emptyList()
+    private var lastApprovalClickAt = 0L
+    private val approvalHandler = Handler(Looper.getMainLooper())
+    private val approvalPoll = object : Runnable {
+        override fun run() {
+            pollApprovalCards()
+            approvalHandler.postDelayed(this, 1500)
+        }
+    }
     private var fileCallback: ValueCallback<Array<Uri>>? = null
 
     private val multiProfileSupported: Boolean
@@ -387,6 +414,9 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Layar awal card ----------
     private fun showHome() {
+        approvalHandler.removeCallbacks(approvalPoll)
+        pendingApprovals = emptyList()
+        approvalPanel = null
         currentCardId = null
         currentTabId = null
         browserFrame = null
@@ -658,6 +688,8 @@ class MainActivity : AppCompatActivity() {
         card.activeTabId = tab.id
         saveState()
         cookiePanel = null
+        approvalPanel = null
+        pendingApprovals = emptyList()
         root.removeAllViews()
 
         val frame = FrameLayout(this).apply { setBackgroundColor(bg) }
@@ -730,6 +762,9 @@ class MainActivity : AppCompatActivity() {
 
         attachWebView(card, tab)
         addFloatingCookieButton(frame)
+        addFloatingShieldButton(frame)
+        approvalHandler.removeCallbacks(approvalPoll)
+        approvalHandler.postDelayed(approvalPoll, 800)
         root.addView(frame)
     }
 
@@ -1191,6 +1226,360 @@ class MainActivity : AppCompatActivity() {
         frame.addView(overlay)
     }
 
+    // ---------- Perisai biru Muse: jalan pintas kartu izin, manual ----------
+    // Perisai hanya muncul saat halaman muse.ai menampilkan kartu izin.
+    // Menekan pilihan di panel menekan tombol asli di kartu itu.
+    // Tidak ada persetujuan otomatis.
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun addFloatingShieldButton(frame: FrameLayout) {
+        val container = FrameLayout(this).apply {
+            contentDescription = "Kartu izin Muse menunggu"
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(dp(40), dp(44)).apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+                marginEnd = dp(16)
+                bottomMargin = dp(112)
+            }
+        }
+        val shield = object : View(this) {
+            private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#0082FB")
+                style = Paint.Style.FILL
+            }
+            private val check = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                style = Paint.Style.STROKE
+                strokeWidth = dpF(3.2f)
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val w = width.toFloat()
+                val h = height.toFloat()
+                val path = Path().apply {
+                    moveTo(w * 0.5f, h * 0.04f)
+                    lineTo(w * 0.9f, h * 0.18f)
+                    lineTo(w * 0.9f, h * 0.48f)
+                    cubicTo(w * 0.9f, h * 0.72f, w * 0.72f, h * 0.88f, w * 0.5f, h * 0.97f)
+                    cubicTo(w * 0.28f, h * 0.88f, w * 0.1f, h * 0.72f, w * 0.1f, h * 0.48f)
+                    lineTo(w * 0.1f, h * 0.18f)
+                    close()
+                }
+                canvas.drawPath(path, fill)
+                val tick = Path().apply {
+                    moveTo(w * 0.31f, h * 0.5f)
+                    lineTo(w * 0.45f, h * 0.64f)
+                    lineTo(w * 0.71f, h * 0.35f)
+                }
+                canvas.drawPath(tick, check)
+            }
+        }.apply {
+            layoutParams = FrameLayout.LayoutParams(dp(28), dp(33)).apply {
+                gravity = Gravity.CENTER
+            }
+            elevation = dpF(10f)
+        }
+        container.addView(shield)
+        val badge = label("1", 9f, Color.WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#FF5A4E"))
+                setStroke(dp(2), bg)
+            }
+            layoutParams = FrameLayout.LayoutParams(dp(16), dp(16)).apply {
+                gravity = Gravity.TOP or Gravity.END
+            }
+        }
+        container.addView(badge)
+        shieldBadge = badge
+        shieldButton = container
+
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0f
+        var startY = 0f
+        var moved = false
+        container.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startX = view.x
+                    startY = view.y
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (abs(dx) > dpF(8f) || abs(dy) > dpF(8f)) moved = true
+                    if (moved) {
+                        val parent = view.parent as? View
+                        val maxX = ((parent?.width ?: view.width) - view.width).toFloat()
+                        val maxY = ((parent?.height ?: view.height) - view.height).toFloat()
+                        view.x = (startX + dx).coerceIn(0f, maxX.coerceAtLeast(0f))
+                        view.y = (startY + dy).coerceIn(0f, maxY.coerceAtLeast(0f))
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) showApprovalPanel()
+                    true
+                }
+                else -> false
+            }
+        }
+        frame.addView(container)
+    }
+
+    private fun approvalScanScript(): String = """
+        (function(){
+          function txt(e){return (e.innerText||e.textContent||'').replace(/\s+/g,' ').trim();}
+          function visible(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0;}
+          function buttons(card){return Array.prototype.slice.call(
+            card.querySelectorAll('button,[role="button"]')).filter(visible);}
+          function classify(label){
+            var t=label.toLowerCase();
+            if(/don't allow|do not allow|deny|tolak|jangan izinkan|tidak izinkan/.test(t)) return 'deny';
+            var wider=/all websites|all web|any website|every website|all actions|all connectors|semua situs|semua akses|semua tindakan|semua konektor/.test(t);
+            if(/always|selalu/.test(t)) return wider?'wider':'always';
+            if(/allow|izinkan|setujui|approve/.test(t)) return 'once';
+            return 'other';
+          }
+          var cards=Array.prototype.slice.call(
+            document.querySelectorAll('[data-testid="hatch-inline-approval-card"]')).filter(visible);
+          if(!cards.length){
+            var all=Array.prototype.slice.call(
+              document.querySelectorAll('div,section,article,li')).filter(visible);
+            cards=all.filter(function(e){
+              var t=txt(e).toLowerCase();
+              if(t.length>1200) return false;
+              var kinds=buttons(e).map(function(b){return classify(txt(b));});
+              return kinds.indexOf('deny')>=0 &&
+                (kinds.indexOf('once')>=0||kinds.indexOf('always')>=0) &&
+                /(approval|permission|allow|access|izin|persetujuan|akses|website|situs)/.test(t);
+            });
+            cards=cards.filter(function(e){
+              return !cards.some(function(o){return o!==e&&e.contains(o);});
+            });
+          }
+          window.__cbApprovalCards=cards;
+          window.__cbApprovalClassify=classify;
+          return JSON.stringify(cards.map(function(card,i){
+            var kinds=buttons(card).map(function(b){return classify(txt(b));});
+            var t=txt(card);
+            return {index:i,title:t.slice(0,220),
+              checkout:/(checkout|payment|purchase|pay now|place order|pembayaran|bayar sekarang|beli sekarang)/i.test(t),
+              once:kinds.indexOf('once')>=0,
+              always:kinds.indexOf('always')>=0,
+              deny:kinds.indexOf('deny')>=0};
+          }));
+        })()
+    """.trimIndent()
+
+    private fun pollApprovalCards() {
+        val tabId = currentTabId ?: return
+        val wv = webViews[tabId] ?: return
+        val url = wv.url ?: ""
+        val host = try { URI(url).host?.lowercase() ?: "" } catch (_: Exception) { "" }
+        if (host != "muse.ai" && !host.endsWith(".muse.ai")) {
+            if (pendingApprovals.isNotEmpty()) {
+                pendingApprovals = emptyList()
+                updateShieldVisibility()
+            }
+            return
+        }
+        wv.evaluateJavascript(approvalScanScript()) { result ->
+            if (currentTabId != tabId) return@evaluateJavascript
+            try {
+                if (result.isNullOrBlank() || result == "null") return@evaluateJavascript
+                val inner = JSONObject("{\"v\":$result}").optString("v")
+                val arr = JSONArray(inner)
+                val found = mutableListOf<ApprovalCard>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    found += ApprovalCard(
+                        index = o.optInt("index", i),
+                        title = o.optString("title"),
+                        checkout = o.optBoolean("checkout"),
+                        hasAllowOnce = o.optBoolean("once"),
+                        hasScopedAlways = o.optBoolean("always"),
+                        hasDeny = o.optBoolean("deny")
+                    )
+                }
+                pendingApprovals = found
+                updateShieldVisibility()
+            } catch (_: Exception) {
+                // Halaman sedang berpindah; pemindaian berikutnya mencoba lagi.
+            }
+        }
+    }
+
+    private fun updateShieldVisibility() {
+        val count = pendingApprovals.size
+        shieldBadge?.text = count.toString()
+        shieldButton?.visibility = if (count > 0) View.VISIBLE else View.GONE
+        if (count == 0) closeApprovalPanel()
+    }
+
+    private fun showApprovalPanel() {
+        val frame = browserFrame ?: return
+        if (pendingApprovals.isEmpty()) {
+            Toast.makeText(this, "Belum ada kartu izin yang menunggu.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        approvalPanel?.let { frame.removeView(it) }
+        val card = pendingApprovals.first()
+
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(150, 0, 0, 0))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener { closeApprovalPanel() }
+        }
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = clayCard(28)
+            elevation = dpF(14f)
+            setPadding(dp(18), dp(16), dp(18), dp(18))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.BOTTOM
+                setMargins(dp(14), dp(14), dp(14), dp(14))
+            }
+            isClickable = true
+        }
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val headTitles = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+        }
+        headTitles.addView(label("Muse meminta izin", 19f, textMain, bold = true))
+        headTitles.addView(
+            label(
+                if (pendingApprovals.size > 1)
+                    "${pendingApprovals.size} kartu menunggu · ditangani satu per satu"
+                else "1 kartu menunggu",
+                12f, textMuted
+            ).apply { setPadding(0, dp(4), 0, 0) }
+        )
+        head.addView(headTitles)
+        head.addView(smallTileButton("✕", "Tutup panel izin") { closeApprovalPanel() })
+        sheet.addView(head)
+
+        sheet.addView(label(card.title.ifBlank { "Kartu izin Muse" }, 14f, textMain).apply {
+            setPadding(0, dp(14), 0, 0)
+            setLineSpacing(0f, 1.25f)
+        })
+        if (card.checkout) {
+            sheet.addView(
+                label(
+                    "Ini kartu belanja/pembayaran. Periksa baik-baik sebelum menyetujui.",
+                    13f, gold, bold = true
+                ).apply { setPadding(0, dp(12), 0, 0) }
+            )
+        }
+        sheet.addView(
+            label(
+                "Pilihan di bawah menekan tombol asli di kartu Muse. Tidak ada yang disetujui sendiri.",
+                12f, textMuted
+            ).apply { setPadding(0, dp(10), 0, dp(6)) }
+        )
+
+        if (card.hasAllowOnce) {
+            sheet.addView(pillButton("Setujui sekali") {
+                pressApprovalButton(card.index, "once")
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10) }
+            })
+        }
+        if (card.hasScopedAlways && !card.checkout) {
+            sheet.addView(pillButton("Selalu izinkan") {
+                pressApprovalButton(card.index, "always")
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10) }
+            })
+        }
+        if (card.hasDeny) {
+            sheet.addView(pillButton("Tolak") {
+                pressApprovalButton(card.index, "deny")
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10) }
+            })
+        }
+        overlay.addView(sheet)
+        approvalPanel = overlay
+        frame.addView(overlay)
+    }
+
+    private fun pressApprovalButton(index: Int, kind: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastApprovalClickAt < 2500) return
+        lastApprovalClickAt = now
+        val tabId = currentTabId ?: return
+        val wv = webViews[tabId] ?: return
+        val safeKind = when (kind) {
+            "once", "always", "deny" -> kind
+            else -> return
+        }
+        closeApprovalPanel()
+        val script = """
+            (function(){
+              var cards=window.__cbApprovalCards||[];
+              var card=cards[$index];
+              if(!card) return 'missing';
+              var classify=window.__cbApprovalClassify;
+              if(!classify) return 'missing';
+              var bs=Array.prototype.slice.call(
+                card.querySelectorAll('button,[role="button"]'));
+              for(var i=0;i<bs.length;i++){
+                var label=(bs[i].innerText||bs[i].textContent||'')
+                  .replace(/\s+/g,' ').trim();
+                if(classify(label)==='$safeKind'){ bs[i].click(); return 'clicked'; }
+              }
+              return 'missing';
+            })()
+        """.trimIndent()
+        wv.evaluateJavascript(script) { result ->
+            if (result?.contains("clicked") == true) {
+                Toast.makeText(this, "Pilihanmu diteruskan ke kartu Muse.", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(
+                    this,
+                    "Kartunya sudah berubah. Tekan perisai lagi untuk melihat yang terbaru.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            approvalHandler.postDelayed({ pollApprovalCards() }, 900)
+        }
+    }
+
+    private fun closeApprovalPanel() {
+        approvalPanel?.let { browserFrame?.removeView(it) }
+        approvalPanel = null
+    }
+
     private fun parseCookieHeader(header: String): List<Pair<String, String>> {
         if (header.isBlank()) return emptyList()
         return header.split(';').mapNotNull { part ->
@@ -1227,6 +1616,7 @@ class MainActivity : AppCompatActivity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
+            approvalPanel != null -> closeApprovalPanel()
             cookiePanel != null -> closeCookiePanel()
             currentCardId != null -> {
                 val wv = webViews[currentTabId]
@@ -1251,6 +1641,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        approvalHandler.removeCallbacks(approvalPoll)
         for (wv in webViews.values) {
             (wv.parent as? ViewGroup)?.removeView(wv)
             wv.stopLoading()
