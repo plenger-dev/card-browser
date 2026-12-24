@@ -1,6 +1,7 @@
 package app.cardbrowser
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -17,7 +18,8 @@ class SiteIconView(
     context: Context,
     private val url: String,
     private val title: String,
-    private val active: Boolean = false
+    private val active: Boolean = false,
+    private val avatar: Bitmap? = null
 ) : View(context) {
 
     private val density = resources.displayMetrics.density
@@ -77,6 +79,25 @@ class SiteIconView(
         val cx = w / 2f
         val cy = h / 2f
         val s = min(w, h)
+        if (avatar != null) {
+            // Avatar profil akun (mis. Muse) memenuhi tile, dipotong
+            // mengikuti sudut membulat tile.
+            val clip = Path().apply { addRoundRect(rect, radius, radius, Path.Direction.CW) }
+            canvas.save()
+            canvas.clipPath(clip)
+            val srcSide = min(avatar.width, avatar.height)
+            val src = android.graphics.Rect(
+                (avatar.width - srcSide) / 2, (avatar.height - srcSide) / 2,
+                (avatar.width + srcSide) / 2, (avatar.height + srcSide) / 2
+            )
+            canvas.drawBitmap(avatar, src, rect, fillPaint)
+            canvas.restore()
+            strokePaint.strokeWidth = if (active) dp(2.4f) else dp(1f)
+            strokePaint.color = if (active) Color.parseColor("#9FE8C9")
+            else Color.argb(80, 159, 232, 201)
+            canvas.drawRoundRect(rect, radius, radius, strokePaint)
+            return
+        }
         when {
             host().contains("instagram") -> drawInstagram(canvas, cx, cy, s)
             host().contains("muse.ai") || title.equals("Muse", true) -> drawMuse(canvas, cx, cy, s)
@@ -179,5 +200,109 @@ class SiteIconView(
         val source = title.ifBlank { host().removePrefix("www.") }
         val letter = source.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "?"
         shadowedText(canvas, letter, cx, cy, s * 0.42f, Color.parseColor("#DCE9E2"))
+    }
+}
+
+
+/** Ikon navigasi vektor: home, reload, back, forward. Digambar sendiri
+ *  supaya tajam dan seragam, tidak bergantung glyph font. */
+class NavIconView(
+    context: Context,
+    private val kind: String,
+    private val enabledLook: Boolean = true
+) : View(context) {
+    private val density = resources.displayMetrics.density
+    private fun dp(v: Float) = v * density
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    init {
+        isClickable = true
+        isFocusable = true
+        elevation = dp(6f)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val pad = dp(1.5f)
+        val rect = RectF(pad, pad, w - pad, h - pad)
+        val radius = min(w, h) * 0.34f
+        bgPaint.shader = LinearGradient(
+            rect.left, rect.top, rect.right, rect.bottom,
+            intArrayOf(Color.parseColor("#23453C"), Color.parseColor("#13261F")),
+            null, Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(rect, radius, radius, bgPaint)
+        bgPaint.shader = null
+        strokePaint.strokeWidth = dp(1f)
+        strokePaint.color = Color.argb(90, 159, 232, 201)
+        canvas.drawRoundRect(rect, radius, radius, strokePaint)
+
+        val cx = w / 2f
+        val cy = h / 2f
+        val s = min(w, h)
+        val main = if (enabledLook) Color.parseColor("#EEFAF4")
+        else Color.argb(90, 238, 250, 244)
+        val accent = if (enabledLook) Color.parseColor("#9FE8C9")
+        else Color.argb(90, 159, 232, 201)
+        strokePaint.strokeWidth = s * 0.085f
+        when (kind) {
+            "home" -> {
+                val roof = Path().apply {
+                    moveTo(cx - s * 0.27f, cy - s * 0.02f)
+                    lineTo(cx, cy - s * 0.28f)
+                    lineTo(cx + s * 0.27f, cy - s * 0.02f)
+                }
+                strokePaint.color = accent
+                canvas.drawPath(roof, strokePaint)
+                val body = Path().apply {
+                    moveTo(cx - s * 0.19f, cy - s * 0.08f)
+                    lineTo(cx - s * 0.19f, cy + s * 0.25f)
+                    lineTo(cx + s * 0.19f, cy + s * 0.25f)
+                    lineTo(cx + s * 0.19f, cy - s * 0.08f)
+                }
+                strokePaint.color = main
+                canvas.drawPath(body, strokePaint)
+                fillPaint.color = accent
+                canvas.drawCircle(cx, cy + s * 0.10f, s * 0.055f, fillPaint)
+            }
+            "reload" -> {
+                val r = s * 0.26f
+                val arc = RectF(cx - r, cy - r, cx + r, cy + r)
+                strokePaint.color = main
+                canvas.drawArc(arc, -55f, 285f, false, strokePaint)
+                // Kepala panah di ujung atas arc
+                val tipX = cx + r * 0.57f
+                val tipY = cy - r * 0.82f
+                val head = Path().apply {
+                    moveTo(tipX - s * 0.16f, tipY - s * 0.02f)
+                    lineTo(tipX + s * 0.03f, tipY - s * 0.03f)
+                    lineTo(tipX + s * 0.01f, tipY + s * 0.16f)
+                    close()
+                }
+                fillPaint.color = accent
+                canvas.drawPath(head, fillPaint)
+            }
+            "back", "forward" -> {
+                val dir = if (kind == "back") -1f else 1f
+                val path = Path().apply {
+                    moveTo(cx - dir * s * 0.13f, cy - s * 0.24f)
+                    lineTo(cx + dir * s * 0.15f, cy)
+                    lineTo(cx - dir * s * 0.13f, cy + s * 0.24f)
+                }
+                strokePaint.color = if (enabledLook) accent else main
+                strokePaint.strokeWidth = s * 0.11f
+                canvas.drawPath(path, strokePaint)
+            }
+        }
     }
 }

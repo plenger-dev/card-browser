@@ -7,6 +7,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -45,13 +47,18 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.net.URI
+import java.net.URL
 import java.net.URLEncoder
 import java.util.UUID
 import kotlin.math.abs
@@ -67,7 +74,10 @@ data class CardState(
     var name: String,
     val tabs: MutableList<TabState> = mutableListOf(TabState()),
     var activeTabId: String = "",
-    var used: Boolean = false
+    var used: Boolean = false,
+    var avatarPath: String = "",
+    var avatarSource: String = "",
+    var avatarManual: Boolean = false
 ) {
     init {
         if (activeTabId.isBlank() && tabs.isNotEmpty()) activeTabId = tabs.first().id
@@ -125,6 +135,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private var addressLabel: TextView? = null
+    private var backButton: View? = null
+    private var forwardButton: View? = null
+    private var pendingAvatarCardId: String? = null
+    private val avatarBitmaps = mutableMapOf<String, Bitmap>()
+    private val lastAvatarCheckAt = mutableMapOf<String, Long>()
+
+    // Pemilih foto/video bawaan Android (seperti galeri), bukan file manager.
+    private val mediaPicker = registerForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(10)
+    ) { uris -> deliverFileChooser(uris) }
+    private val documentPicker = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris -> deliverFileChooser(uris) }
+    private val avatarPicker = registerForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        val cardId = pendingAvatarCardId
+        pendingAvatarCardId = null
+        if (uri != null && cardId != null) {
+            val card = cards.firstOrNull { it.id == cardId }
+            if (card != null && saveAvatarFromUri(card, uri)) {
+                card.avatarManual = true
+                card.avatarSource = ""
+                saveState()
+                Toast.makeText(this, "Avatar ${card.name} diganti.", Toast.LENGTH_SHORT).show()
+                refreshCurrentUi()
+            }
+        }
+    }
 
     private val multiProfileSupported: Boolean
         get() = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
@@ -179,7 +219,10 @@ class MainActivity : AppCompatActivity() {
                     name = cardName,
                     tabs = tabs,
                     activeTabId = o.optString("activeTabId", tabs.first().id),
-                    used = o.optBoolean("used", inferredUsed)
+                    used = o.optBoolean("used", inferredUsed),
+                    avatarPath = o.optString("avatarPath", ""),
+                    avatarSource = o.optString("avatarSource", ""),
+                    avatarManual = o.optBoolean("avatarManual", false)
                 )
             }
         } catch (_: Exception) {
@@ -207,11 +250,78 @@ class MainActivity : AppCompatActivity() {
                     .put("name", card.name)
                     .put("used", card.used)
                     .put("activeTabId", card.activeTabId)
+                    .put("avatarPath", card.avatarPath)
+                    .put("avatarSource", card.avatarSource)
+                    .put("avatarManual", card.avatarManual)
                     .put("tabs", tabsArr)
             )
         }
         getSharedPreferences("card_browser", Context.MODE_PRIVATE)
             .edit().putString("cards", arr.toString()).apply()
+    }
+
+    // ---------- Avatar akun per card ----------
+    private fun avatarBitmap(card: CardState): Bitmap? {
+        avatarBitmaps[card.id]?.let { return it }
+        if (card.avatarPath.isBlank()) return null
+        val bmp = try {
+            BitmapFactory.decodeFile(card.avatarPath)
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        avatarBitmaps[card.id] = bmp
+        return bmp
+    }
+
+    private fun saveAvatarBitmap(card: CardState, source: Bitmap): Boolean {
+        return try {
+            val side = minOf(source.width, source.height)
+            val square = Bitmap.createBitmap(
+                source, (source.width - side) / 2, (source.height - side) / 2, side, side
+            )
+            val scaled = Bitmap.createScaledBitmap(square, 256, 256, true)
+            val file = File(filesDir, "avatar_${card.id}.png")
+            FileOutputStream(file).use { out ->
+                scaled.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            card.avatarPath = file.absolutePath
+            avatarBitmaps[card.id] = scaled
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun saveAvatarFromUri(card: CardState, uri: Uri): Boolean {
+        return try {
+            val bmp = contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it)
+            } ?: return false
+            saveAvatarBitmap(card, bmp)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun refreshCurrentUi() {
+        val card = currentCard()
+        val tab = currentTab()
+        if (card != null && tab != null) openBrowser(card, tab) else showHome()
+    }
+
+    private fun deliverFileChooser(uris: List<Uri>) {
+        val callback = fileCallback ?: return
+        fileCallback = null
+        callback.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+    }
+
+    private fun iconButton(
+        kind: String, desc: String, sizeDp: Int = 38,
+        enabledLook: Boolean = true, onClick: () -> Unit
+    ): View = NavIconView(this, kind, enabledLook).apply {
+        contentDescription = desc
+        layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        setOnClickListener { onClick() }
     }
 
     // ---------- Pembantu tampilan clay 3D ----------
@@ -301,12 +411,17 @@ class MainActivity : AppCompatActivity() {
                 dp(if (showLabel) 68 else tileDp + 4), ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginEnd = dp(if (showLabel) 8 else 6) }
         }
-        val icon = SiteIconView(this, tab.url, tab.title, active).apply {
+        val isMuseTab = hostOf(tab.url).contains("muse.ai") ||
+            tab.title.equals("Muse", true)
+        val icon = SiteIconView(
+            this, tab.url, tab.title, active,
+            avatar = if (isMuseTab) avatarBitmap(card) else null
+        ).apply {
             layoutParams = LinearLayout.LayoutParams(dp(tileDp), dp(tileDp))
             elevation = dpF(7f)
             setOnClickListener { onClick() }
             setOnLongClickListener {
-                confirmCloseTab(card, tab)
+                if (isMuseTab) showMuseTabMenu(card, tab) else confirmCloseTab(card, tab)
                 true
             }
         }
@@ -352,6 +467,39 @@ class MainActivity : AppCompatActivity() {
             })
         }
         return wrap
+    }
+
+    private fun showMuseTabMenu(card: CardState, tab: TabState) {
+        val options = mutableListOf(
+            "Pilih avatar akun ${card.name} dari foto",
+            "Tutup tab"
+        )
+        if (card.avatarPath.isNotBlank()) options.add(1, "Hapus avatar ${card.name}")
+        AlertDialog.Builder(this)
+            .setTitle("Tab Muse · ${card.name}")
+            .setItems(options.toTypedArray()) { _, which ->
+                when (options[which]) {
+                    "Tutup tab" -> confirmCloseTab(card, tab)
+                    "Hapus avatar ${card.name}" -> {
+                        try { File(card.avatarPath).delete() } catch (_: Exception) {}
+                        card.avatarPath = ""
+                        card.avatarSource = ""
+                        card.avatarManual = false
+                        avatarBitmaps.remove(card.id)
+                        saveState()
+                        refreshCurrentUi()
+                    }
+                    else -> {
+                        pendingAvatarCardId = card.id
+                        avatarPicker.launch(
+                            PickVisualMediaRequest(
+                                ActivityResultContracts.PickVisualMedia.ImageOnly
+                            )
+                        )
+                    }
+                }
+            }
+            .show()
     }
 
     /** Kotak kecil untuk membuka situs baru di tab baru, tanpa kolom alamat tetap. */
@@ -482,12 +630,6 @@ class MainActivity : AppCompatActivity() {
                 true
             }
         })
-        header.addView(label("🍪", 20f).apply {
-            gravity = Gravity.CENTER
-            background = clayMint(14)
-            elevation = dpF(7f)
-            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
-        })
         column.addView(header)
 
         if (!multiProfileSupported) {
@@ -516,7 +658,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         column.addView(label(
-            "Tekan ikon ▦+ di atas untuk card sesi baru. Tekan lama ikon itu untuk memunculkan card tersembunyi.",
+            "Tekan ▦+ untuk card sesi baru. Tekan lama card untuk menghapusnya. Tekan lama ikon Muse untuk ganti avatar akun atau tutup tab.",
             11f, textMuted
         ).apply {
             gravity = Gravity.CENTER
@@ -569,11 +711,23 @@ class MainActivity : AppCompatActivity() {
             isClickable = true
             isFocusable = true
             setOnClickListener { openBrowser(card, card.activeTab()) }
+            setOnLongClickListener {
+                confirmDeleteCard(card)
+                true
+            }
         }
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+        }
+        avatarBitmap(card)?.let { bmp ->
+            header.addView(SiteIconView(this, "https://muse.ai", card.name, false, bmp).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
+                    marginEnd = dp(10)
+                }
+                setOnClickListener { openBrowser(card, card.activeTab()) }
+            })
         }
         header.addView(label(card.name, 19f, textMain, bold = true))
         // Pensil kecil tanpa lingkaran
@@ -635,6 +789,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Edit card")
             .setView(input)
             .setNegativeButton("Batal", null)
+            .setNeutralButton("Hapus card") { _, _ -> confirmDeleteCard(card) }
             .setPositiveButton("Simpan") { _, _ ->
                 val name = input.text.toString().trim()
                 if (name.isNotEmpty()) {
@@ -645,6 +800,51 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             .show()
+    }
+
+    private fun confirmDeleteCard(card: CardState) {
+        AlertDialog.Builder(this)
+            .setTitle("Hapus card ${card.name}?")
+            .setMessage(
+                "Card ini beserta ${card.tabs.size} tab dan sesi loginnya akan dihapus " +
+                    "dari aplikasi ini. Card lain tidak terpengaruh."
+            )
+            .setNegativeButton("Batal", null)
+            .setPositiveButton("Hapus") { _, _ -> deleteCard(card) }
+            .show()
+    }
+
+    private fun deleteCard(card: CardState) {
+        for (tab in card.tabs) {
+            approvalsByTab.remove(tab.id)
+            webViews.remove(tab.id)?.let { wv ->
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.stopLoading()
+                wv.destroy()
+            }
+        }
+        if (card.avatarPath.isNotBlank()) {
+            try { File(card.avatarPath).delete() } catch (_: Exception) {}
+        }
+        avatarBitmaps.remove(card.id)
+        cards.remove(card)
+        if (multiProfileSupported) {
+            try {
+                ProfileStore.getInstance().deleteProfile("card_${card.id}")
+            } catch (_: Exception) {
+                // Profil WebView lama dibiarkan; card-nya sudah terhapus.
+            }
+        }
+        if (cards.isEmpty()) {
+            cards += CardState(name = "Card 1", used = true)
+        }
+        if (currentCardId == card.id) {
+            currentCardId = null
+            currentTabId = null
+        }
+        saveState()
+        Toast.makeText(this, "Card ${card.name} dihapus.", Toast.LENGTH_SHORT).show()
+        showHome()
     }
 
     private fun confirmCloseTab(card: CardState, tab: TabState) {
@@ -708,11 +908,16 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
         }
 
-        // Satu baris atas ramping: card, ikon tab, tambah, home, refresh.
+        // Header dua baris dengan ruang lega:
+        // baris 1: nama card, ikon tab, home, reload.
+        // baris 2: back <, alamat, forward >, cookie kecil.
         val top = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(8), dp(10), dp(8))
         }
         val titleBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -725,7 +930,7 @@ class MainActivity : AppCompatActivity() {
             ellipsize = android.text.TextUtils.TruncateAt.END
         })
         titleBox.addView(label("Sesi ini saja", 10f, textMuted))
-        top.addView(titleBox)
+        row1.addView(titleBox)
 
         val stripScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -733,21 +938,80 @@ class MainActivity : AppCompatActivity() {
         }
         tabStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         stripScroll.addView(tabStrip)
-        top.addView(stripScroll)
+        row1.addView(stripScroll)
         refreshTabStrip()
 
-        top.addView(smallTileButton("⌂", "Kembali ke daftar card", 34, 38) {
+        row1.addView(iconButton("home", "Kembali ke daftar card", 38) {
             syncCurrentTab()
             showHome()
         }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginStart = dp(6)
         })
-        top.addView(smallTileButton("↻", "Muat ulang", 34, 38) {
+        row1.addView(iconButton("reload", "Muat ulang", 38) {
             webViews[currentTabId]?.reload()
         }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginStart = dp(6)
         })
+        top.addView(row1)
+
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        backButton = iconButton("back", "Kembali", 36) {
+            webViews[currentTabId]?.let { if (it.canGoBack()) it.goBack() }
+        }
+        row2.addView(backButton)
+        addressLabel = label("", 13f, textMuted).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), 0, dp(14), 0)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(999f)
+                setColor(Color.parseColor("#12241F"))
+                setStroke(dp(1), Color.argb(70, 159, 232, 201))
+            }
+            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+                marginStart = dp(6)
+                marginEnd = dp(6)
+            }
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Alamat halaman, ketuk untuk mengubah"
+            setOnClickListener { promptEditUrl() }
+        }
+        row2.addView(addressLabel)
+        forwardButton = iconButton("forward", "Maju", 36) {
+            webViews[currentTabId]?.let { if (it.canGoForward()) it.goForward() }
+        }
+        row2.addView(forwardButton)
+        // Cookie pindah ke header, kecil saja, tidak lagi melayang
+        // menghalangi halaman.
+        row2.addView(label("🍪", 15f).apply {
+            gravity = Gravity.CENTER
+            contentDescription = "Lihat cookie tab ini"
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#23453C"), Color.parseColor("#13261F"))
+            ).apply {
+                cornerRadius = dpF(12f)
+                setStroke(dp(1), Color.argb(90, 159, 232, 201))
+            }
+            elevation = dpF(6f)
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+                marginStart = dp(6)
+            }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { showCookiePanel() }
+        })
+        top.addView(row2)
         column.addView(top)
+        updateNavButtons()
 
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -771,10 +1035,67 @@ class MainActivity : AppCompatActivity() {
         frame.addView(column)
 
         attachWebView(card, tab)
-        addFloatingCookieButton(frame)
+        updateNavButtons()
         root.addView(frame)
         addGlobalApprovalOverlays()
         startApprovalPolling()
+    }
+
+    private fun updateNavButtons() {
+        val wv = webViews[currentTabId]
+        val url = wv?.url?.takeIf { it.isNotBlank() && !it.startsWith("data:") }
+            ?: currentTab()?.url.orEmpty()
+        addressLabel?.text = url.ifBlank { "Tab baru" }
+        // Ikon back/forward digambar ulang mengikuti bisa/tidaknya navigasi.
+        val parentBack = backButton?.parent as? ViewGroup
+        val parentForward = forwardButton?.parent as? ViewGroup
+        if (parentBack != null && backButton != null) {
+            val idx = parentBack.indexOfChild(backButton)
+            val canBack = wv?.canGoBack() == true
+            val fresh = iconButton("back", "Kembali", 36, canBack) {
+                webViews[currentTabId]?.let { if (it.canGoBack()) it.goBack() }
+            }
+            parentBack.removeView(backButton)
+            parentBack.addView(fresh, idx)
+            backButton = fresh
+        }
+        if (parentForward != null && forwardButton != null) {
+            val idx = parentForward.indexOfChild(forwardButton)
+            val canForward = wv?.canGoForward() == true
+            val fresh = iconButton("forward", "Maju", 36, canForward) {
+                webViews[currentTabId]?.let { if (it.canGoForward()) it.goForward() }
+            }
+            parentForward.removeView(forwardButton)
+            parentForward.addView(fresh, idx)
+            forwardButton = fresh
+        }
+    }
+
+    private fun promptEditUrl() {
+        val card = currentCard() ?: return
+        val tab = currentTab() ?: return
+        val input = EditText(this).apply {
+            setText(webViews[tab.id]?.url?.takeIf { it.startsWith("http") } ?: tab.url)
+            setSelection(text.length)
+            hint = "Ketik alamat atau kata pencarian…"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_GO
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Buka alamat")
+            .setView(input)
+            .setNegativeButton("Batal", null)
+            .setPositiveButton("Buka") { _, _ ->
+                val url = normalizeUrl(input.text.toString())
+                if (url.isNotBlank()) {
+                    tab.url = url
+                    card.used = true
+                    saveState()
+                    ensureWebView(card, tab).loadUrl(url)
+                }
+            }
+            .show()
     }
 
     private fun refreshTabStrip() {
@@ -874,6 +1195,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 onWebViewNavigated(card, tab, view, url)
+                if (view != null && isMuseUrl(url ?: "")) injectEnterNewline(view)
                 cookieManager.flush()
             }
 
@@ -905,19 +1227,30 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 fileCallback?.onReceiveValue(null)
                 fileCallback = filePathCallback
-                val intent = fileChooserParams?.createIntent()
-                    ?: Intent(Intent.ACTION_GET_CONTENT).apply {
-                        type = "*/*"
-                        addCategory(Intent.CATEGORY_OPENABLE)
+                // Tombol + di kolom ketikan: beri pilihan dulu, foto/video
+                // lewat pemilih galeri Android atau file lewat dokumen.
+                // Dulu langsung membuka file manager.
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Lampirkan")
+                    .setItems(arrayOf("Foto atau video", "File")) { _, which ->
+                        try {
+                            if (which == 0) {
+                                mediaPicker.launch(
+                                    PickVisualMediaRequest(
+                                        ActivityResultContracts.PickVisualMedia.ImageAndVideo
+                                    )
+                                )
+                            } else {
+                                documentPicker.launch(arrayOf("*/*"))
+                            }
+                        } catch (_: Exception) {
+                            deliverFileChooser(emptyList())
+                        }
                     }
-                return try {
-                    @Suppress("DEPRECATION")
-                    startActivityForResult(intent, 4101)
-                    true
-                } catch (_: Exception) {
-                    fileCallback = null
-                    false
-                }
+                    .setNegativeButton("Batal") { _, _ -> deliverFileChooser(emptyList()) }
+                    .setOnCancelListener { deliverFileChooser(emptyList()) }
+                    .show()
+                return true
             }
 
             override fun onCreateWindow(
@@ -969,6 +1302,7 @@ class MainActivity : AppCompatActivity() {
         saveState()
         if (currentCardId == card.id && currentTabId == tab.id) {
             refreshTabStrip()
+            updateNavButtons()
         }
     }
 
@@ -1025,58 +1359,7 @@ class MainActivity : AppCompatActivity() {
             ProfileStore.getInstance().getOrCreateProfile("card_${card.id}").cookieManager
         } else null
 
-    // ---------- Tombol cookie melayang di dalam halaman website ----------
-    @SuppressLint("ClickableViewAccessibility")
-    private fun addFloatingCookieButton(frame: FrameLayout) {
-        val button = label("🍪", 20f).apply {
-            gravity = Gravity.CENTER
-            contentDescription = "Lihat cookie tab ini"
-            background = clayMint(999)
-            elevation = dpF(10f)
-            layoutParams = FrameLayout.LayoutParams(dp(44), dp(44)).apply {
-                gravity = Gravity.BOTTOM or Gravity.END
-                marginEnd = dp(14)
-                bottomMargin = dp(58)
-            }
-        }
-        var downRawX = 0f
-        var downRawY = 0f
-        var startX = 0f
-        var startY = 0f
-        var moved = false
-        button.setOnTouchListener { view, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    startX = view.x
-                    startY = view.y
-                    moved = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    if (abs(dx) > dpF(8f) || abs(dy) > dpF(8f)) moved = true
-                    if (moved) {
-                        val parent = view.parent as? View
-                        val maxX = ((parent?.width ?: view.width) - view.width).toFloat()
-                        val maxY = ((parent?.height ?: view.height) - view.height).toFloat()
-                        view.x = (startX + dx).coerceIn(0f, maxX.coerceAtLeast(0f))
-                        view.y = (startY + dy).coerceIn(0f, maxY.coerceAtLeast(0f))
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) showCookiePanel()
-                    true
-                }
-                else -> false
-            }
-        }
-        frame.addView(button)
-    }
-
+    // ---------- Panel cookie tab ini (tombolnya di header) ----------
     private fun showCookiePanel() {
         val card = currentCard() ?: return
         val tab = currentTab() ?: return
@@ -1313,10 +1596,10 @@ class MainActivity : AppCompatActivity() {
             contentDescription = "Kartu izin Muse dan pengaturan auto-approval"
             visibility = View.VISIBLE
             alpha = 0.55f
-            layoutParams = FrameLayout.LayoutParams(dp(40), dp(44)).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(32), dp(36)).apply {
                 gravity = Gravity.BOTTOM or Gravity.END
-                marginEnd = dp(16)
-                bottomMargin = dp(112)
+                marginEnd = dp(10)
+                bottomMargin = dp(96)
             }
         }
         val shield = object : View(this) {
@@ -1353,7 +1636,7 @@ class MainActivity : AppCompatActivity() {
                 canvas.drawPath(tick, check)
             }
         }.apply {
-            layoutParams = FrameLayout.LayoutParams(dp(28), dp(33)).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(23), dp(27)).apply {
                 gravity = Gravity.CENTER
             }
             elevation = dpF(10f)
@@ -1458,6 +1741,94 @@ class MainActivity : AppCompatActivity() {
         })()
     """.trimIndent()
 
+    // Enter di kolom ketikan Muse = garis baru, bukan langsung kirim.
+    // Kirim tetap lewat tombol kirim di halaman.
+    private fun injectEnterNewline(wv: WebView) {
+        val script = """
+            (function(){
+              if(window.__cbEnterNewline) return 'already';
+              window.__cbEnterNewline = true;
+              document.addEventListener('keydown', function(e){
+                if(e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.metaKey ||
+                   e.altKey || e.isComposing) return;
+                var t = e.target;
+                var ed = t && t.closest ?
+                  t.closest('textarea,[contenteditable="true"],[role="textbox"]') : null;
+                if(!ed) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.stopImmediatePropagation();
+                if(ed.tagName === 'TEXTAREA' || ed.tagName === 'INPUT'){
+                  var start = ed.selectionStart || ed.value.length;
+                  var end = ed.selectionEnd || start;
+                  ed.setRangeText('\n', start, end, 'end');
+                  ed.dispatchEvent(new InputEvent('input',
+                    {bubbles:true, inputType:'insertLineBreak'}));
+                } else {
+                  document.execCommand('insertParagraph');
+                }
+              }, true);
+              return 'injected';
+            })()
+        """.trimIndent()
+        wv.evaluateJavascript(script, null)
+    }
+
+    // Coba kenali avatar profil Muse di halaman akun ini. Bila pemilik
+    // sudah memilih avatar manual, hasil deteksi tidak menimpanya.
+    private fun maybeDetectAvatar(card: CardState, tab: TabState, wv: WebView) {
+        if (card.avatarManual) return
+        val now = System.currentTimeMillis()
+        if (now - (lastAvatarCheckAt[tab.id] ?: 0L) < 30000) return
+        lastAvatarCheckAt[tab.id] = now
+        val script = """
+            (function(){
+              var imgs = Array.prototype.slice.call(document.images || []);
+              var best = null, bestScore = 0;
+              imgs.forEach(function(img){
+                var src = img.currentSrc || img.src || '';
+                if(src.indexOf('https://') !== 0) return;
+                var r = img.getBoundingClientRect();
+                if(r.width < 20 || r.width > 140 || r.height < 20 || r.height > 140) return;
+                if(Math.abs(r.width - r.height) > 12) return;
+                var hint = ((img.alt || '') + ' ' + (img.className || '') + ' ' + src).toLowerCase();
+                var score = 0;
+                if(/avatar/.test(hint)) score += 5;
+                if(/profile|profil|account|akun/.test(hint)) score += 3;
+                if(img.naturalWidth >= 64) score += 1;
+                if(r.top < 220) score += 1;
+                if(score > bestScore){ bestScore = score; best = src; }
+              });
+              return bestScore >= 5 ? best : '';
+            })()
+        """.trimIndent()
+        wv.evaluateJavascript(script) { result ->
+            val src = result?.trim()?.trim('"')?.replace("\\/", "/").orEmpty()
+            if (src.isBlank() || src == "null" || src == card.avatarSource) {
+                return@evaluateJavascript
+            }
+            Thread {
+                try {
+                    val bmp = URL(src).openStream().use { BitmapFactory.decodeStream(it) }
+                    if (bmp != null) {
+                        runOnUiThread {
+                            val hadAvatar = card.avatarPath.isNotBlank()
+                            if (!card.avatarManual && saveAvatarBitmap(card, bmp)) {
+                                card.avatarSource = src
+                                saveState()
+                                // Jangan ganggu ketikan: segarkan tampilan
+                                // hanya saat avatar pertama kali muncul.
+                                if (!hadAvatar) refreshCurrentUi()
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Avatar gagal diunduh; ikon M tetap dipakai.
+                }
+            }.start()
+        }
+    }
+
     private fun pollApprovalCards() {
         ensureBackgroundMuseTabs()
         // Pindai semua tab muse.ai di semua card/akun, bukan hanya tab
@@ -1480,6 +1851,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
         for ((card, tab, wv) in targets) {
+            injectEnterNewline(wv)
+            maybeDetectAvatar(card, tab, wv)
             wv.evaluateJavascript(approvalScanScript()) { result ->
                 try {
                     if (result.isNullOrBlank() || result == "null") return@evaluateJavascript
