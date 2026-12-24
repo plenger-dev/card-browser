@@ -259,6 +259,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         migrateAutoPresetV5()
+        migrateAutoPresetV6()
         adBlockEnabled = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
             .getBoolean("adblock_enabled", true)
         loadState()
@@ -675,7 +676,7 @@ class MainActivity : AppCompatActivity() {
                 dp(if (showLabel) 52 else tileDp), ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginEnd = dp(if (showLabel) 6 else 4) }
         }
-        val isMuseTab = hostOf(tab.url).contains("muse.ai") ||
+        val isMuseTab = isMuseUrl(tab.url) ||
             tab.title.equals("Muse", true)
         val icon = SiteIconView(
             this, tab.url, tab.title, active,
@@ -823,7 +824,7 @@ class MainActivity : AppCompatActivity() {
         val host = hostOf(tab.url)
         return when {
             host.contains("instagram") -> "Instagram"
-            host.contains("muse.ai") -> "Muse"
+            isMuseUrl(tab.url) -> "Muse"
             host.contains("pr.social") -> "PR.SOCIAL"
             tab.title.isNotBlank() && tab.title != "Tab baru" -> tab.title
             host.isNotBlank() -> host.removePrefix("www.")
@@ -2279,7 +2280,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun isMuseUrl(url: String): Boolean {
         val host = hostOf(url)
-        return host == "muse.ai" || host.endsWith(".muse.ai")
+        // muse.ai dapat redirect ke agent.meta.ai (domain aplikasi Muse
+        // yang sama, dipakai juga link konektor). Pemindai lama hanya
+        // mengakui muse.ai, jadi tab yang sudah redirect tidak pernah
+        // dipindai dan kartu izinnya tidak tertekan otomatis.
+        return host == "muse.ai" || host.endsWith(".muse.ai") ||
+            host == "agent.meta.ai" || host.endsWith(".agent.meta.ai")
     }
 
     // Buat WebView untuk tab muse.ai di card lain yang belum pernah dibuka
@@ -2319,7 +2325,7 @@ class MainActivity : AppCompatActivity() {
                 // Tab Muse diparkir untuk pemindaian kartu izin; tab
                 // YouTube diparkir (tetap terlihat bagi halaman, alpha 0)
                 // supaya video/musiknya tidak pause saat pindah tab.
-                if (!isMuseUrl(wv.url ?: tab.url) &&
+                if (!isMuseUrl(wv.url ?: "") && !isMuseUrl(tab.url) &&
                     !isYouTubeUrl(wv.url ?: tab.url)
                 ) continue
                 (wv.parent as? ViewGroup)?.removeView(wv)
@@ -2452,42 +2458,82 @@ class MainActivity : AppCompatActivity() {
 
     private fun approvalScanScript(): String = """
         (function(){
-          function txt(e){return (e.innerText||e.textContent||e.getAttribute('aria-label')||e.title||'').replace(/\s+/g,' ').trim();}
-          function visible(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0;}
-          function buttons(card){return Array.prototype.slice.call(
-            card.querySelectorAll('button,[role="button"]')).filter(visible);}
+          function txt(e){
+            return (e.getAttribute('aria-label')||e.innerText||e.textContent||e.title||'')
+              .replace(/\s+/g,' ').trim();
+          }
+          function shown(e){
+            // Jangan wajibkan rect > 0: kartu bisa di luar layar / WebView
+            // diparkir. Cukup pastikan tidak display:none / hidden.
+            try {
+              var st=getComputedStyle(e);
+              if(st.display==='none'||st.visibility==='hidden') return false;
+            } catch(err) {}
+            return true;
+          }
+          function deepAll(root, selector, out){
+            out=out||[];
+            try {
+              var found=root.querySelectorAll(selector);
+              for(var i=0;i<found.length;i++) out.push(found[i]);
+              var all=root.querySelectorAll('*');
+              for(var j=0;j<all.length;j++){
+                if(all[j].shadowRoot) deepAll(all[j].shadowRoot, selector, out);
+              }
+            } catch(err) {}
+            return out;
+          }
+          function buttons(card){
+            return deepAll(card,'button,[role="button"]').filter(shown);
+          }
           function classify(label){
             var t=label.toLowerCase();
             if(/don't allow|do not allow|deny|tolak|jangan izinkan|tidak izinkan/.test(t)) return 'deny';
             var wider=/all websites|all web|any website|every website|all actions|all connectors|semua situs|semua akses|semua tindakan|semua konektor/.test(t);
             if(/always|selalu/.test(t)) return wider?'wider':'always';
-            if(/allow|izinkan|setujui|approve/.test(t)) return 'once';
+            if(/allow once|approve once|izinkan sekali|setujui sekali|allow|izinkan|setujui|approve/.test(t)) return 'once';
             return 'other';
           }
-          var cards=Array.prototype.slice.call(
-            document.querySelectorAll('[data-testid="hatch-inline-approval-card"]')).filter(visible);
-          if(!cards.length){
-            var all=Array.prototype.slice.call(
-              document.querySelectorAll('div,section,article,li')).filter(visible);
-            cards=all.filter(function(e){
-              var t=txt(e).toLowerCase();
-              if(t.length>1200) return false;
-              var kinds=buttons(e).map(function(b){return classify(txt(b));});
-              return kinds.indexOf('deny')>=0 &&
-                (kinds.indexOf('once')>=0||kinds.indexOf('always')>=0) &&
-                /(approval|permission|allow|access|izin|persetujuan|akses|website|situs)/.test(t);
-            });
-            cards=cards.filter(function(e){
-              return !cards.some(function(o){return o!==e&&e.contains(o);});
-            });
+          function isCheckout(t){
+            var x=t.toLowerCase();
+            // Ketat: kata payment/pembayaran saja tidak cukup (kartu izin
+            // konektor seperti GitHub push bisa menyebutnya di teks scope
+            // dan dulu ikut tersaring sebagai kartu pembayaran).
+            if(/checkout|pay now|place order|complete purchase|bayar sekarang|beli sekarang|selesaikan pembayaran|konfirmasi pembayaran/.test(x)) return true;
+            return /(payment|pembayaran|purchase|belanja)/.test(x) &&
+              /(total|rp\s?[0-9]|\$\s?[0-9]|€\s?[0-9]|£\s?[0-9])/.test(x);
           }
+          function findCards(){
+            var cards=deepAll(document,'[data-testid="hatch-inline-approval-card"]')
+              .filter(shown);
+            if(!cards.length){
+              var all=deepAll(document,'div,section,article,li,form,[role="dialog"],[role="alertdialog"]')
+                .filter(shown);
+              cards=all.filter(function(e){
+                var t=txt(e).toLowerCase();
+                if(t.length>6000) return false;
+                var kinds=buttons(e).map(function(b){return classify(txt(b));});
+                return kinds.indexOf('deny')>=0 &&
+                  (kinds.indexOf('once')>=0||kinds.indexOf('always')>=0) &&
+                  /(approval|permission|allow|access|izin|persetujuan|akses|website|situs|setujui)/.test(t);
+              });
+              cards=cards.filter(function(e){
+                return !cards.some(function(o){return o!==e&&e.contains(o);});
+              });
+            }
+            return cards;
+          }
+          var cards=findCards();
           window.__cbApprovalCards=cards;
           window.__cbApprovalClassify=classify;
+          window.__cbFindApprovalCards=findCards;
+          window.__cbApprovalButtons=buttons;
+          window.__cbApprovalTxt=txt;
           return JSON.stringify(cards.map(function(card,i){
             var kinds=buttons(card).map(function(b){return classify(txt(b));});
             var t=txt(card);
             return {index:i,title:t.slice(0,220),
-              checkout:/(checkout|payment|purchase|pay now|place order|pembayaran|bayar sekarang|beli sekarang)/i.test(t),
+              checkout:isCheckout(t),
               once:kinds.indexOf('once')>=0,
               always:kinds.indexOf('always')>=0,
               deny:kinds.indexOf('deny')>=0};
@@ -2646,7 +2692,9 @@ class MainActivity : AppCompatActivity() {
         for (card in cards) {
             for (tab in card.tabs) {
                 val wv = webViews[tab.id] ?: continue
-                if (isMuseUrl(wv.url ?: tab.url)) targets += Triple(card, tab, wv)
+                if (isMuseUrl(wv.url ?: "") || isMuseUrl(tab.url)) {
+                    targets += Triple(card, tab, wv)
+                }
             }
         }
         val targetIds = targets.map { it.second.id }.toSet()
@@ -2726,6 +2774,24 @@ class MainActivity : AppCompatActivity() {
             .commit()
     }
 
+    /** Preset v6 (sekali jalan saat update ke 0.2.5): tegaskan lagi
+     *  auto-approval aktif terus + selalu izinkan + cadangan setujui
+     *  sekali, kartu pembayaran tetap manual. Tes nyata 2026-12-25:
+     *  kartu GitHub push (hanya Setujui sekali/Tolak) tidak tertekan
+     *  otomatis di APK lama. Sesudah migrasi ini pilihan pemilik di
+     *  panel dihormati apa adanya. */
+    private fun migrateAutoPresetV6() {
+        val prefs = autoPrefs()
+        if (prefs.getBoolean("auto_preset_v6", false)) return
+        prefs.edit()
+            .putLong("auto_until", Long.MAX_VALUE)
+            .putBoolean("auto_always", true)
+            .putBoolean("auto_once", true)
+            .putBoolean("auto_checkout", false)
+            .putBoolean("auto_preset_v6", true)
+            .commit()
+    }
+
     private fun autoLog(kind: String, title: String) {
         val prefs = autoPrefs()
         val arr = try { JSONArray(prefs.getString("auto_log", "[]")) } catch (_: Exception) { JSONArray() }
@@ -2760,7 +2826,7 @@ class MainActivity : AppCompatActivity() {
             }
             val key = card.tabId + "|" + kind + "|" + card.title
             val now = System.currentTimeMillis()
-            if (key == lastAutoApprovalKey && now - lastAutoApprovalAt < 15000) continue
+            if (key == lastAutoApprovalKey && now - lastAutoApprovalAt < 5000) continue
             // Catat hanya bila klik benar-benar terkirim, supaya kegagalan
             // sesaat tidak mengunci percobaan berikutnya selama 15 detik.
             val dispatched = pressApprovalButton(card, kind) {
@@ -3061,17 +3127,40 @@ class MainActivity : AppCompatActivity() {
         val index = card.index
         val script = """
             (function(){
-              var cards=window.__cbApprovalCards||[];
+              // Pindai ulang segar: elemen kartu lama bisa sudah diganti
+              // React sejak pemindaian terakhir.
+              var cards=(window.__cbFindApprovalCards?
+                window.__cbFindApprovalCards():window.__cbApprovalCards)||[];
               var card=cards[$index];
               if(!card) return 'missing';
               var classify=window.__cbApprovalClassify;
-              if(!classify) return 'missing';
-              var bs=Array.prototype.slice.call(
-                card.querySelectorAll('button,[role="button"]'));
+              var buttons=window.__cbApprovalButtons;
+              var txt=window.__cbApprovalTxt;
+              if(!classify||!buttons||!txt) return 'missing';
+              var bs=buttons(card);
               for(var i=0;i<bs.length;i++){
-                var label=(bs[i].innerText||bs[i].textContent||bs[i].getAttribute('aria-label')||bs[i].title||'')
-                  .replace(/\s+/g,' ').trim();
-                if(classify(label)==='$safeKind'){ bs[i].click(); return 'clicked'; }
+                if(classify(txt(bs[i]))==='$safeKind'){
+                  if(bs[i].disabled) return 'missing';
+                  try { bs[i].scrollIntoView({block:'center'}); } catch(e) {}
+                  // Rangkaian event lengkap supaya handler React yang
+                  // mendengarkan pointer/mouse ikut terpicu, bukan
+                  // hanya click sintetis.
+                  var types=['pointerdown','mousedown','pointerup','mouseup'];
+                  for(var j=0;j<types.length;j++){
+                    try {
+                      var ev;
+                      if(types[j].indexOf('pointer')===0 && window.PointerEvent){
+                        ev=new PointerEvent(types[j],
+                          {bubbles:true,cancelable:true,pointerId:1,pointerType:'touch'});
+                      } else {
+                        ev=new MouseEvent(types[j],{bubbles:true,cancelable:true});
+                      }
+                      bs[i].dispatchEvent(ev);
+                    } catch(e) {}
+                  }
+                  bs[i].click();
+                  return 'clicked';
+                }
               }
               return 'missing';
             })()
