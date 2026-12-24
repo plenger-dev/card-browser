@@ -40,14 +40,12 @@ dependencies {
 // Ikon aplikasi dari gambar utuh pilihan pemilik. Berkas gambar disimpan
 // sebagai teks base64 supaya bisa di-push, lalu dirakit jadi PNG mipmap
 // saat build. Gambar tidak dipotong; hanya diubah ukurannya.
-def launcherIconResDir = layout.buildDirectory.dir("generated/launcher-icon-res")
+def launcherIconResDir = layout.projectDirectory.dir("src/main/res")
 def launcherIconSource = layout.projectDirectory.file("icon/launcher.jpg.b64")
 
 tasks.register("generateLauncherIcon") {
-    inputs.file(launcherIconSource)
-    outputs.dir(launcherIconResDir)
     doLast {
-        def outDir = launcherIconResDir.get().asFile
+        def outDir = launcherIconResDir.asFile
         def encoded = launcherIconSource.asFile.text.replaceAll("\\s", "")
         def bytes = java.util.Base64.decoder.decode(encoded)
         def image = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(bytes))
@@ -99,13 +97,6 @@ tasks.register("generateLauncherIcon") {
     }
 }
 
-android {
-    sourceSets {
-        main {
-            res.srcDir(launcherIconResDir.get().asFile)
-        }
-    }
-}
 
 tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Resources") }
     .configureEach { dependsOn("generateLauncherIcon") }
