@@ -6,6 +6,7 @@ import android.app.AlertDialog
 import android.app.Dialog
 import android.app.DownloadManager
 import android.content.ClipData
+import android.content.ContentValues
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -26,6 +27,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.provider.MediaStore
 import android.text.InputType
 import android.view.Gravity
 import android.view.MotionEvent
@@ -37,6 +39,8 @@ import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
 import android.webkit.GeolocationPermissions
+import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -59,6 +63,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import androidx.webkit.ProfileStore
+import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONArray
@@ -164,6 +169,11 @@ class MainActivity : AppCompatActivity() {
     }
     private var backButton: View? = null
     private var forwardButton: View? = null
+    // Sesi unduhan blob:/data: yang sedang berjalan, dikunci token acak
+    // sekali pakai yang hanya dibuat saat DownloadListener terpicu klik
+    // unduh pengguna. Bridge JS menolak semua panggilan tanpa token ini.
+    private val blobDownloads = mutableMapOf<String, BlobDownloadSession>()
+    private val ytAdblockHandlers = mutableMapOf<String, ScriptHandler>()
     private var pendingAvatarCardId: String? = null
     private val avatarBitmaps = mutableMapOf<String, Bitmap>()
     private val lastAvatarCheckAt = mutableMapOf<String, Long>()
@@ -275,7 +285,30 @@ class MainActivity : AppCompatActivity() {
             if (adBlockEnabled) "Adblocker nyala." else "Adblocker mati.",
             Toast.LENGTH_SHORT
         ).show()
+        // Skrip adblock YouTube dipasang/dicabut mengikuti toggle.
+        for ((tabId, wv) in webViews) {
+            if (adBlockEnabled) registerYtAdblock(tabId, wv)
+            else ytAdblockHandlers.remove(tabId)?.remove()
+        }
         webViews[currentTabId]?.reload()
+    }
+
+    /** Pasang adblock YouTube sejak document-start (sebelum skrip halaman
+     *  jalan) khusus origin YouTube. Fallback injeksi biasa di
+     *  onPageStarted/onPageFinished bila fitur ini tidak didukung. */
+    private fun registerYtAdblock(tabId: String, wv: WebView) {
+        if (ytAdblockHandlers.containsKey(tabId)) return
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
+        try {
+            ytAdblockHandlers[tabId] = WebViewCompat.addDocumentStartJavaScript(
+                wv, AdBlocker.youtubeAdblockJs,
+                setOf(
+                    "https://youtube.com", "https://*.youtube.com",
+                    "https://youtube-nocookie.com", "https://*.youtube-nocookie.com"
+                )
+            )
+        } catch (_: Exception) {
+        }
     }
 
     /** Cek berkala tab YouTube mana yang sedang memutar; jaga foreground
@@ -1594,6 +1627,10 @@ class MainActivity : AppCompatActivity() {
             cacheMode = WebSettings.LOAD_DEFAULT
         }
         applyDesktopMode(wv, tab)
+        // Bridge unduhan blob:/data:. Tanpa token sesi aktif (dibuat hanya
+        // saat pengguna menekan unduh) semua panggilan bridge ditolak.
+        wv.addJavascriptInterface(BlobDownloadBridge(), "CardBrowserDownload")
+        if (adBlockEnabled) registerYtAdblock(tab.id, wv)
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
                 view: WebView?, request: WebResourceRequest?
@@ -1623,6 +1660,15 @@ class MainActivity : AppCompatActivity() {
                 return super.shouldInterceptRequest(view, request)
             }
 
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                // Cadangan bila document-start script tidak didukung WebView.
+                if (view != null && adBlockEnabled && isYouTubeUrl(url ?: "")) {
+                    view.evaluateJavascript(AdBlocker.youtubeAdblockJs, null)
+                    view.evaluateJavascript(AdBlocker.youtubeKeepAliveJs, null)
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 onWebViewNavigated(card, tab, view, url)
@@ -1632,6 +1678,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (view != null && isYouTubeUrl(url ?: "")) {
                     view.evaluateJavascript(AdBlocker.youtubeKeepAliveJs, null)
+                    if (adBlockEnabled) {
+                        view.evaluateJavascript(AdBlocker.youtubeAdblockJs, null)
+                    }
                 }
                 cookieManager.flush()
             }
@@ -1697,7 +1746,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         wv.setDownloadListener(DownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-            startDownload(card, url, userAgent, contentDisposition, mimeType)
+            startDownload(card, wv, url, userAgent, contentDisposition, mimeType)
         })
 
         webViews[tab.id] = wv
@@ -1741,12 +1790,128 @@ class MainActivity : AppCompatActivity() {
         wv.post { wv.requestFocus() }
     }
 
+    // ---------- Unduhan (http/https via DownloadManager, blob:/data: via bridge) ----------
+    private class BlobDownloadSession(
+        val token: String,
+        var fileName: String,
+        var mimeType: String?,
+        val tempFile: File,
+        val createdAt: Long = System.currentTimeMillis()
+    ) {
+        var out: FileOutputStream? = null
+        var bytes: Long = 0
+        var done: Boolean = false
+    }
+
+    /** Bridge hanya menerima data untuk token sesi yang dibuat
+     *  DownloadListener saat pengguna menekan unduh. Token sekali pakai,
+     *  kedaluwarsa 3 menit, nama berkas & tujuan ditentukan aplikasi
+     *  (bukan halaman), ukuran dibatasi 128 MB. */
+    // Harus publik: WebView memanggil metode bridge lewat refleksi.
+    inner class BlobDownloadBridge {
+        @JavascriptInterface
+        fun suggestName(token: String?, name: String?) {
+            val session = sessionFor(token) ?: return
+            val clean = sanitizeFileName(name ?: "")
+            // Hanya terima saran nama bila nama dari listener masih generik.
+            if (clean.isNotBlank() && isGenericFileName(session.fileName)) {
+                session.fileName = clean
+            }
+        }
+
+        @JavascriptInterface
+        fun chunk(token: String?, base64: String?): Boolean {
+            val session = sessionFor(token) ?: return false
+            if (base64.isNullOrEmpty()) return true
+            return try {
+                val bytes = Base64.decode(base64, Base64.DEFAULT)
+                synchronized(session) {
+                    if (session.done) return false
+                    if (session.bytes + bytes.size > 128L * 1024 * 1024) {
+                        failBlobDownload(session, "berkas terlalu besar")
+                        return false
+                    }
+                    val out = session.out ?: FileOutputStream(session.tempFile)
+                        .also { session.out = it }
+                    out.write(bytes)
+                    session.bytes += bytes.size
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun finish(token: String?, ok: Boolean, mimeType: String?, error: String?) {
+            val session = sessionFor(token) ?: return
+            if (!mimeType.isNullOrBlank() && mimeType != "application/octet-stream") {
+                session.mimeType = mimeType
+            }
+            if (ok) finishBlobDownload(session)
+            else failBlobDownload(session, error ?: "gagal mengambil berkas")
+        }
+    }
+
+    private fun sessionFor(token: String?): BlobDownloadSession? {
+        if (token.isNullOrBlank()) return null
+        val session = synchronized(blobDownloads) { blobDownloads[token] } ?: return null
+        if (System.currentTimeMillis() - session.createdAt > 3 * 60 * 1000L) {
+            failBlobDownload(session, "sesi unduhan kedaluwarsa")
+            return null
+        }
+        return session
+    }
+
+    private fun isGenericFileName(name: String): Boolean =
+        name.isBlank() || name == "download" || name == "download.bin" ||
+            name.startsWith("download.")
+
+    private fun sanitizeFileName(raw: String): String {
+        var name = raw.substringAfterLast('/').substringAfterLast('\\').trim()
+        name = name.replace(Regex("[\\u0000-\\u001F<>:\"|?*]"), "_")
+        if (name.startsWith(".")) name = "_$name"
+        if (name.length > 120) {
+            val dot = name.lastIndexOf('.')
+            name = if (dot > 0) name.take(100) + name.substring(dot).take(20)
+            else name.take(120)
+        }
+        return name
+    }
+
+    private fun downloadFileName(
+        url: String, contentDisposition: String?, mimeType: String?
+    ): String {
+        // Nama dari Content-Disposition paling bisa dipercaya.
+        val cd = contentDisposition ?: ""
+        val star = Regex("filename\\*=UTF-8''([^;]+)", RegexOption.IGNORE_CASE)
+            .find(cd)?.groupValues?.get(1)
+        val plain = Regex("filename=\"?([^\";]+)\"?", RegexOption.IGNORE_CASE)
+            .find(cd)?.groupValues?.get(1)
+        val fromCd = sanitizeFileName(
+            try {
+                java.net.URLDecoder.decode(star ?: plain ?: "", "UTF-8")
+            } catch (_: Exception) {
+                star ?: plain ?: ""
+            }
+        )
+        if (fromCd.isNotBlank() && !isGenericFileName(fromCd)) return fromCd
+        val guessed = sanitizeFileName(URLUtil.guessFileName(url, contentDisposition, mimeType))
+        if (guessed.isNotBlank() && !isGenericFileName(guessed)) return guessed
+        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType ?: "")
+        return if (!ext.isNullOrBlank()) "download.$ext" else "download.bin"
+    }
+
     private fun startDownload(
-        card: CardState, url: String, userAgent: String?,
+        card: CardState, wv: WebView, url: String, userAgent: String?,
         contentDisposition: String?, mimeType: String?
     ) {
+        val fileName = downloadFileName(url, contentDisposition, mimeType)
+        if (url.startsWith("blob:") || url.startsWith("data:")) {
+            startBlobDownload(wv, url, fileName, mimeType)
+            return
+        }
         try {
-            val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
             val request = DownloadManager.Request(Uri.parse(url)).apply {
                 setMimeType(mimeType)
                 addRequestHeader("User-Agent", userAgent ?: "")
@@ -1770,6 +1935,166 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Unduhan tidak bisa dimulai.", Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    /** blob:/data: hanya hidup di konteks halaman, jadi isinya diambil
+     *  dari WebView itu sendiri lalu dikirim per potongan ke bridge. */
+    private fun startBlobDownload(
+        wv: WebView, url: String, fileName: String, mimeType: String?
+    ) {
+        // Bersihkan sesi lama yang kedaluwarsa.
+        synchronized(blobDownloads) {
+            blobDownloads.values
+                .filter { System.currentTimeMillis() - it.createdAt > 3 * 60 * 1000L }
+                .forEach { it.tempFile.delete() }
+            blobDownloads.entries.removeAll {
+                System.currentTimeMillis() - it.value.createdAt > 3 * 60 * 1000L
+            }
+        }
+        val token = UUID.randomUUID().toString()
+        val temp = File(cacheDir, "blob_download_$token.tmp")
+        try { temp.createNewFile() } catch (_: Exception) {}
+        val session = BlobDownloadSession(token, fileName, mimeType, temp)
+        synchronized(blobDownloads) { blobDownloads[token] = session }
+        Toast.makeText(this, "Mengunduh: $fileName", Toast.LENGTH_SHORT).show()
+        val jsUrl = JSONObject.quote(url)
+        val jsToken = JSONObject.quote(token)
+        val script = """
+            (function(){
+              var token = $jsToken, url = $jsUrl;
+              var bridge = window.CardBrowserDownload;
+              if (!bridge) return;
+              try {
+                var anchors = document.querySelectorAll('a[download]');
+                for (var i = 0; i < anchors.length; i++) {
+                  if (anchors[i].href === url && anchors[i].download) {
+                    bridge.suggestName(token, anchors[i].download);
+                    break;
+                  }
+                }
+              } catch (e) {}
+              function fail(msg){ try { bridge.finish(token, false, '', String(msg)); } catch (e) {} }
+              fetch(url).then(function(resp){ return resp.blob(); }).then(function(blob){
+                return blob.arrayBuffer().then(function(buf){
+                  var bytes = new Uint8Array(buf);
+                  var CHUNK = 262144;
+                  for (var off = 0; off < bytes.length; off += CHUNK) {
+                    var part = bytes.subarray(off, Math.min(off + CHUNK, bytes.length));
+                    var bin = '';
+                    for (var j = 0; j < part.length; j += 32768) {
+                      bin += String.fromCharCode.apply(
+                        null, part.subarray(j, Math.min(j + 32768, part.length)));
+                    }
+                    if (!bridge.chunk(token, btoa(bin))) {
+                      fail('potongan berkas ditolak aplikasi');
+                      return;
+                    }
+                  }
+                  bridge.finish(token, true, blob.type || '', '');
+                });
+              }).catch(function(err){ fail(err && err.message ? err.message : err); });
+            })();
+        """.trimIndent()
+        wv.evaluateJavascript(script, null)
+    }
+
+    private fun closeBlobSession(session: BlobDownloadSession) {
+        synchronized(session) {
+            session.done = true
+            try { session.out?.close() } catch (_: Exception) {}
+            session.out = null
+        }
+        synchronized(blobDownloads) { blobDownloads.remove(session.token) }
+    }
+
+    private fun failBlobDownload(session: BlobDownloadSession, reason: String) {
+        if (session.done) return
+        closeBlobSession(session)
+        session.tempFile.delete()
+        runOnUiThread {
+            Toast.makeText(
+                this, "Unduhan gagal: ${session.fileName} ($reason)",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun finishBlobDownload(session: BlobDownloadSession) {
+        if (session.done) return
+        closeBlobSession(session)
+        Thread {
+            val saved = saveToDownloads(session)
+            session.tempFile.delete()
+            runOnUiThread {
+                if (saved != null) {
+                    Toast.makeText(
+                        this, "Tersimpan di Download: $saved", Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    Toast.makeText(
+                        this, "Unduhan gagal disimpan: ${session.fileName}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }.start()
+    }
+
+    /** Simpan ke folder Download publik. Android 10+ lewat MediaStore
+     *  (tanpa izin penyimpanan); versi lama coba folder publik, lalu
+     *  folder unduhan khusus aplikasi sebagai cadangan. */
+    private fun saveToDownloads(session: BlobDownloadSession): String? {
+        val name = sanitizeFileName(session.fileName).ifBlank { "download.bin" }
+        val ext = name.substringAfterLast('.', "").lowercase()
+        val mime = session.mimeType?.takeIf { it.isNotBlank() }
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?: "application/octet-stream"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, name)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+                ) ?: return null
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    session.tempFile.inputStream().use { it.copyTo(out) }
+                } ?: return null
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+                return name
+            } catch (_: Exception) {
+                return null
+            }
+        }
+        val publicDir = Environment.getExternalStoragePublicDirectory(
+            Environment.DIRECTORY_DOWNLOADS
+        )
+        val appDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        for (dir in listOf(publicDir, appDir)) {
+            try {
+                if (dir == null) continue
+                dir.mkdirs()
+                var target = File(dir, name)
+                var n = 1
+                while (target.exists()) {
+                    val base = name.substringBeforeLast('.')
+                    val suffix = if (ext.isNotBlank()) ".$ext" else ""
+                    target = File(dir, "$base ($n)$suffix")
+                    n++
+                }
+                session.tempFile.inputStream().use { input ->
+                    FileOutputStream(target).use { input.copyTo(it) }
+                }
+                return target.name
+            } catch (_: Exception) {
+            }
+        }
+        return null
     }
 
     private fun profileCookieManager(card: CardState): CookieManager? =

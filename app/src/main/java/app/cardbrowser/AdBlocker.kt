@@ -132,7 +132,9 @@ object AdBlocker {
         ) return true
         if (isYouTubeHost(host) &&
             (path.contains("/pagead/") || path.contains("/api/stats/ads") ||
-                path.contains("/ptracking") || path.contains("/api/stats/qoe"))
+                path.contains("/api/stats/atr") || path.contains("/ptracking") ||
+                path.contains("/api/stats/qoe") || path.contains("/get_midroll_") ||
+                path.contains("/ad_break") || path.contains("doubleclick"))
         ) return true
         if ((host == "google.com" || host.endsWith(".google.com")) &&
             (path.startsWith("/pagead/") || path.startsWith("/ads/") ||
@@ -160,11 +162,207 @@ object AdBlocker {
             'ytd-ad-slot-renderer','ytd-in-feed-ad-layout-renderer',
             'ytd-promoted-sparkles-web-renderer','ytd-promoted-video-renderer',
             'ytd-display-ad-renderer','#masthead-ad','ytd-banner-promo-renderer',
-            '.ytp-ad-overlay-container'
+            '.ytp-ad-overlay-container','.ytp-ad-overlay-slot',
+            // Tampilan mobile (m.youtube.com) memakai elemen ytm-*.
+            'ytm-ad-slot-renderer','ytm-in-feed-ad-layout-renderer',
+            'ytm-promoted-video-renderer','ytm-promoted-sparkles-web-renderer',
+            'ytm-companion-ad-renderer','ytm-display-ad-renderer',
+            'ytm-banner-promo-renderer','ad-slot-renderer',
+            '.ad-container','.ytm-ad-overlay','.player-ad-overlay',
+            'ytm-mealbar-promo-renderer','ytd-mealbar-promo-renderer'
           ].join(',') + '{display:none !important;}';
           var s = document.createElement('style');
           s.textContent = css;
           (document.head || document.documentElement).appendChild(s);
+        })();
+    """.trimIndent()
+
+    /**
+     * Adblock khusus YouTube, disuntik sedini mungkin (document-start).
+     * Iklan in-stream YT tidak datang dari domain iklan, tapi dari field
+     * adPlacements/playerAds/adSlots di respons player (ytInitialPlayerResponse
+     * dan youtubei/v1/player|next), lalu videonya disajikan dari googlevideo
+     * yang sama dengan video utama. Jadi field iklan itu dibuang sebelum
+     * dipakai player. Iklan yang tetap lolos di-skip/dipercepat otomatis.
+     * Batasan jujur: respons protobuf dan iklan server-side yang sudah
+     * menyatu di stream video tidak bisa dibuang cara ini.
+     */
+    val youtubeAdblockJs: String = """
+        (function(){
+          if (window.__cbYtAdblock) return; window.__cbYtAdblock = true;
+          var AD_KEYS = {adPlacements:1, playerAds:1, adSlots:1,
+            adBreakHeartbeatParams:1};
+          var AD_RENDERERS = {adSlotRenderer:1, inFeedAdLayoutRenderer:1,
+            promotedSparklesWebRenderer:1, promotedVideoRenderer:1,
+            displayAdRenderer:1, companionAdRenderer:1, searchPyvRenderer:1};
+          function isAdItem(x){
+            if (!x || typeof x !== 'object') return false;
+            for (var k in x) { if (AD_RENDERERS[k]) return true; }
+            return false;
+          }
+          function prune(x, depth){
+            if (!x || typeof x !== 'object' || depth > 16) return x;
+            var i, k;
+            if (Array.isArray(x)) {
+              for (i = x.length - 1; i >= 0; i--) {
+                if (isAdItem(x[i])) x.splice(i, 1);
+                else prune(x[i], depth + 1);
+              }
+              return x;
+            }
+            for (k in x) {
+              if (AD_KEYS[k]) delete x[k];
+              else prune(x[k], depth + 1);
+            }
+            return x;
+          }
+          function hasAdKeys(t){
+            return typeof t === 'string' &&
+              (t.indexOf('adPlacements') >= 0 || t.indexOf('playerAds') >= 0 ||
+               t.indexOf('adSlots') >= 0);
+          }
+          var origParse = JSON.parse;
+          function pruneText(t){
+            if (!hasAdKeys(t)) return t;
+            try { return JSON.stringify(prune(origParse(t), 0)); }
+            catch (e) { return t; }
+          }
+          // 1) Objek awal halaman: pangkas begitu YouTube memasangnya.
+          ['ytInitialPlayerResponse', 'ytInitialData'].forEach(function(name){
+            var val;
+            try {
+              Object.defineProperty(window, name, {
+                configurable: true, enumerable: true,
+                get: function(){ return val; },
+                set: function(v){ val = prune(v, 0); }
+              });
+            } catch (e) {}
+          });
+          try {
+            var ytplayerVal;
+            Object.defineProperty(window, 'ytplayer', {
+              configurable: true, enumerable: true,
+              get: function(){ return ytplayerVal; },
+              set: function(v){
+                try {
+                  var args = v && v.config && v.config.args;
+                  if (args) {
+                    if (args.player_response)
+                      args.player_response = pruneText(args.player_response);
+                    if (args.raw_player_response)
+                      args.raw_player_response = pruneText(args.raw_player_response);
+                  }
+                } catch (e) {}
+                ytplayerVal = v;
+              }
+            });
+          } catch (e) {}
+          // 2) JSON.parse apa pun yang memuat field iklan player.
+          JSON.parse = function(text, reviver){
+            var out = origParse(text, reviver);
+            if (hasAdKeys(text)) prune(out, 0);
+            return out;
+          };
+          // 3) Respons fetch (youtubei player/next/dll) lewat .json()/.text().
+          if (window.Response && Response.prototype) {
+            var origJson = Response.prototype.json;
+            var origText = Response.prototype.text;
+            Response.prototype.json = function(){
+              return origJson.call(this).then(function(data){
+                return prune(data, 0);
+              });
+            };
+            Response.prototype.text = function(){
+              return origText.call(this).then(function(t){
+                return pruneText(t);
+              });
+            };
+          }
+          // 4) Respons XHR youtubei: responseText/response dipangkas.
+          try {
+            var xhrOpen = XMLHttpRequest.prototype.open;
+            var xhrSend = XMLHttpRequest.prototype.send;
+            var textDesc = Object.getOwnPropertyDescriptor(
+              XMLHttpRequest.prototype, 'responseText');
+            var respDesc = Object.getOwnPropertyDescriptor(
+              XMLHttpRequest.prototype, 'response');
+            XMLHttpRequest.prototype.open = function(method, url){
+              this.__cbUrl = url;
+              return xhrOpen.apply(this, arguments);
+            };
+            XMLHttpRequest.prototype.send = function(){
+              var url = String(this.__cbUrl || '');
+              if (/youtubei\/v1\/(player|next|browse|search|get_watch)/.test(url) &&
+                  textDesc && respDesc) {
+                var self = this, cacheText = null, cacheResp = null, done = false;
+                try {
+                  Object.defineProperty(self, 'responseText', {
+                    configurable: true,
+                    get: function(){
+                      var raw = textDesc.get.call(self);
+                      if (self.readyState < 4) return raw;
+                      if (cacheText === null) cacheText = pruneText(raw);
+                      return cacheText;
+                    }
+                  });
+                  Object.defineProperty(self, 'response', {
+                    configurable: true,
+                    get: function(){
+                      var raw = respDesc.get.call(self);
+                      if (self.readyState < 4) return raw;
+                      if (!done) {
+                        done = true;
+                        if (self.responseType === 'json') cacheResp = prune(raw, 0);
+                        else if (!self.responseType || self.responseType === 'text')
+                          cacheResp = pruneText(raw);
+                        else cacheResp = raw;
+                      }
+                      return cacheResp;
+                    }
+                  });
+                } catch (e) {}
+              }
+              return xhrSend.apply(this, arguments);
+            };
+          } catch (e) {}
+          // 5) Iklan yang tetap lolos: klik skip, atau percepat+seek
+          // sampai selesai. Interval ringan 500ms, hanya querySelector.
+          var rateTouched = false, prevMuted = null;
+          function tick(){
+            try {
+              var video = document.querySelector('video');
+              var adShowing = document.querySelector('.ad-showing');
+              if (!adShowing) {
+                if (rateTouched && video) {
+                  video.playbackRate = 1;
+                  if (prevMuted !== null) video.muted = prevMuted;
+                }
+                rateTouched = false; prevMuted = null;
+                return;
+              }
+              var skip = document.querySelector(
+                '.ytp-skip-ad-button,.ytp-ad-skip-button,' +
+                '.ytp-ad-skip-button-modern,.ytm-skip-ad-button,' +
+                'button[class*="skip-ad"],button[class*="skipAd"]');
+              if (skip) { skip.click(); return; }
+              var close = document.querySelector(
+                '.ytp-ad-overlay-close-button,.ytm-ad-overlay-close-button');
+              if (close) close.click();
+              if (video && isFinite(video.duration) && video.duration > 0) {
+                if (prevMuted === null) prevMuted = video.muted;
+                video.muted = true;
+                if (video.playbackRate < 8) video.playbackRate = 8;
+                rateTouched = true;
+                if (video.duration - video.currentTime > 1) {
+                  try {
+                    video.currentTime = Math.max(
+                      video.currentTime, video.duration - 0.5);
+                  } catch (e) {}
+                }
+              }
+            } catch (e) {}
+          }
+          setInterval(tick, 500);
         })();
     """.trimIndent()
 
