@@ -151,8 +151,14 @@ class MainActivity : AppCompatActivity() {
     private val approvalHandler = Handler(Looper.getMainLooper())
     private val approvalPoll = object : Runnable {
         override fun run() {
-            pollApprovalCards()
-            approvalHandler.postDelayed(this, 1500)
+            try {
+                pollApprovalCards()
+            } catch (_: Exception) {
+                // Satu kegagalan sesaat tidak boleh mematikan pemindai
+                // kartu izin selamanya.
+            } finally {
+                approvalHandler.postDelayed(this, 1500)
+            }
         }
     }
     private var fileCallback: ValueCallback<Array<Uri>>? = null
@@ -933,6 +939,7 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(scroll)
         addGlobalApprovalOverlays()
+        startApprovalPolling()
     }
 
     private fun addCard() {
@@ -1663,6 +1670,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                if (view != null && isMuseUrl(url ?: "")) injectMuseKeepAlive(view)
                 // Cadangan bila document-start script tidak didukung WebView.
                 if (view != null && adBlockEnabled && isYouTubeUrl(url ?: "")) {
                     view.evaluateJavascript(AdBlocker.youtubeAdblockJs, null)
@@ -1673,7 +1681,13 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 onWebViewNavigated(card, tab, view, url)
-                if (view != null && isMuseUrl(url ?: "")) injectEnterNewline(view)
+                if (view != null && isMuseUrl(url ?: "")) {
+                    injectEnterNewline(view)
+                    injectMuseKeepAlive(view)
+                    // Kartu izin bisa muncul tepat sesudah halaman/chat
+                    // dimuat; pindai tanpa menunggu king membuka pratinjau.
+                    approvalHandler.postDelayed({ pollApprovalCards() }, 600)
+                }
                 if (view != null && adBlockEnabled) {
                     view.evaluateJavascript(AdBlocker.cosmeticJs, null)
                 }
@@ -2802,6 +2816,42 @@ class MainActivity : AppCompatActivity() {
         wv.evaluateJavascript(script, null)
     }
 
+    /** Jaga halaman Muse tetap mengira dirinya terlihat, termasuk saat
+     *  tabnya diparkir di latar (alpha 0 di belakang konten utama).
+     *  Tanpa ini SPA Muse menunda render/pembaruan kartu izin sampai
+     *  tab/pratinjaunya dibuka pemilik — pengamatan king 2026-12-25:
+     *  auto-approval baru jalan saat kartunya di pratinjau. Dengan ini
+     *  kartu yang baru muncul di tab latar pun terdeteksi pemindai
+     *  berkala dan tertekan otomatis tanpa pratinjau. */
+    private fun injectMuseKeepAlive(wv: WebView) {
+        val script = """
+            (function(){
+              if(window.__cbMuseKeepAlive) return 'already';
+              window.__cbMuseKeepAlive = true;
+              try {
+                Object.defineProperty(document, 'hidden',
+                  {configurable:true, get:function(){ return false; }});
+              } catch(e) {}
+              try {
+                Object.defineProperty(document, 'visibilityState',
+                  {configurable:true, get:function(){ return 'visible'; }});
+              } catch(e) {}
+              try {
+                Object.defineProperty(document, 'hasFocus',
+                  {configurable:true, value:function(){ return true; }});
+              } catch(e) {}
+              window.addEventListener('visibilitychange', function(e){
+                e.stopPropagation(); e.stopImmediatePropagation();
+              }, true);
+              document.addEventListener('visibilitychange', function(e){
+                e.stopPropagation(); e.stopImmediatePropagation();
+              }, true);
+              return 'injected';
+            })()
+        """.trimIndent()
+        wv.evaluateJavascript(script, null)
+    }
+
     // Coba kenali avatar profil Muse di halaman akun ini. Bila pemilik
     // sudah memilih avatar manual, hasil deteksi tidak menimpanya.
     // Cara lama terlalu ketat (wajib kata "avatar" + unduh tanpa sesi),
@@ -2936,6 +2986,7 @@ class MainActivity : AppCompatActivity() {
         }
         for ((card, tab, wv) in targets) {
             injectEnterNewline(wv)
+            injectMuseKeepAlive(wv)
             maybeDetectAvatar(card, tab, wv)
             wv.evaluateJavascript(approvalScanScript()) { result ->
                 try {
@@ -3499,25 +3550,29 @@ class MainActivity : AppCompatActivity() {
 }
 
 /** WebView yang tidak meneruskan sinyal "jendela disembunyikan" ke
- *  halaman YouTube, supaya player tidak auto-pause saat aplikasi
- *  di-background / layar mati. Tab lain berperilaku normal. */
+ *  halaman YouTube (player tidak auto-pause di background) dan ke
+ *  halaman Muse (kartu izin tetap dirender/diperbarui walau tabnya
+ *  diparkir di latar, jadi auto-approval jalan tanpa pratinjau).
+ *  Tab lain berperilaku normal. */
 class KeepAliveWebView(context: Context) : WebView(context) {
-    private fun isYouTube(): Boolean {
+    private fun keepAliveHost(): Boolean {
         val host = try {
             URI(url ?: "").host?.lowercase() ?: ""
         } catch (_: Exception) {
             ""
         }
-        return AdBlocker.isYouTubeHost(host)
+        return AdBlocker.isYouTubeHost(host) ||
+            host == "muse.ai" || host.endsWith(".muse.ai") ||
+            host == "agent.meta.ai" || host.endsWith(".agent.meta.ai")
     }
 
     override fun onWindowVisibilityChanged(visibility: Int) {
-        if (isYouTube() && visibility != View.VISIBLE) return
+        if (keepAliveHost() && visibility != View.VISIBLE) return
         super.onWindowVisibilityChanged(visibility)
     }
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
-        if (isYouTube() && visibility != View.VISIBLE) return
+        if (keepAliveHost() && visibility != View.VISIBLE) return
         super.onVisibilityChanged(changedView, visibility)
     }
 }
