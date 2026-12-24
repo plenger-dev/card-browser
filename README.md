@@ -15,7 +15,10 @@ Browser Android multi-profil untuk pemakaian pribadi.
 - Ikon aplikasi dan tema hijau zamrud-mint-emas mengikuti gambar pilihan pemilik.
 - Perisai biru kecil melayang di halaman Muse saat ada kartu izin menunggu;
   tekan untuk melihat ringkasan lalu memilih setujui sekali, selalu izinkan
-  (bila ditawarkan kartu), atau tolak. Manual, tidak menyetujui sendiri.
+  (bila ditawarkan kartu), atau tolak. Pemilik bisa menyalakan
+  auto-approval (30 menit, 2 jam, atau terus sampai dimatikan) di panel perisai dan memilih jenisnya sendiri:
+  setujui sekali, selalu izinkan, dan/atau kartu pembayaran. Setiap
+  persetujuan otomatis dicatat di log panel (maksimal 100 catatan).
 - Tanpa grup, proxy, spoof, atau fingerprint.
 
 Cookie header adalah kunci login. Jangan membagikannya ke siapa pun.

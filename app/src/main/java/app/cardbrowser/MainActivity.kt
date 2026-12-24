@@ -110,6 +110,8 @@ class MainActivity : AppCompatActivity() {
     private var approvalPanel: View? = null
     private var pendingApprovals: List<ApprovalCard> = emptyList()
     private var lastApprovalClickAt = 0L
+    private var lastAutoApprovalKey = ""
+    private var lastAutoApprovalAt = 0L
     private val approvalHandler = Handler(Looper.getMainLooper())
     private val approvalPoll = object : Runnable {
         override fun run() {
@@ -1229,7 +1231,7 @@ class MainActivity : AppCompatActivity() {
     // ---------- Perisai biru Muse: jalan pintas kartu izin, manual ----------
     // Perisai hanya muncul saat halaman muse.ai menampilkan kartu izin.
     // Menekan pilihan di panel menekan tombol asli di kartu itu.
-    // Tidak ada persetujuan otomatis.
+    // Auto-approval hanya bila pemilik menyalakannya di panel.
 
     @SuppressLint("ClickableViewAccessibility")
     private fun addFloatingShieldButton(frame: FrameLayout) {
@@ -1412,10 +1414,62 @@ class MainActivity : AppCompatActivity() {
                 }
                 pendingApprovals = found
                 updateShieldVisibility()
+                maybeAutoApprove(found.firstOrNull())
             } catch (_: Exception) {
                 // Halaman sedang berpindah; pemindaian berikutnya mencoba lagi.
             }
         }
+    }
+
+
+    // ---------- Auto-approval pilihan pemilik + catatan log ----------
+    private fun autoPrefs() = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
+
+    private fun autoLog(kind: String, title: String) {
+        val prefs = autoPrefs()
+        val arr = try { JSONArray(prefs.getString("auto_log", "[]")) } catch (_: Exception) { JSONArray() }
+        val entry = JSONObject()
+        entry.put("at", System.currentTimeMillis())
+        entry.put("kind", kind)
+        entry.put("title", title.take(220))
+        arr.put(entry)
+        while (arr.length() > 100) arr.remove(0)
+        prefs.edit().putString("auto_log", arr.toString()).apply()
+    }
+
+    private fun maybeAutoApprove(card: ApprovalCard?) {
+        if (card == null) return
+        val prefs = autoPrefs()
+        val until = prefs.getLong("auto_until", 0L)
+        if (System.currentTimeMillis() > until) return
+        if (card.checkout && !prefs.getBoolean("auto_checkout", false)) return
+        val kind = when {
+            !card.checkout && prefs.getBoolean("auto_always", false) && card.hasScopedAlways -> "always"
+            prefs.getBoolean("auto_once", false) && card.hasAllowOnce -> "once"
+            else -> return
+        }
+        val key = kind + "|" + card.title
+        val now = System.currentTimeMillis()
+        if (key == lastAutoApprovalKey && now - lastAutoApprovalAt < 15000) return
+        lastAutoApprovalKey = key
+        lastAutoApprovalAt = now
+        autoLog(kind, card.title)
+        pressApprovalButton(card.index, kind)
+    }
+
+    private fun autoToggleRow(sheet: LinearLayout, labelText: String, key: String) {
+        val prefs = autoPrefs()
+        val on = prefs.getBoolean(key, false)
+        sheet.addView(pillButton((if (on) "☑ " else "☐ ") + labelText) {
+            prefs.edit().putBoolean(key, !on).apply()
+            closeApprovalPanel()
+            showApprovalPanel()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        })
     }
 
     private fun updateShieldVisibility() {
@@ -1493,7 +1547,7 @@ class MainActivity : AppCompatActivity() {
         }
         sheet.addView(
             label(
-                "Pilihan di bawah menekan tombol asli di kartu Muse. Tidak ada yang disetujui sendiri.",
+                "Pilihan di bawah menekan tombol asli di kartu Muse.",
                 12f, textMuted
             ).apply { setPadding(0, dp(10), 0, dp(6)) }
         )
@@ -1527,6 +1581,56 @@ class MainActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply { topMargin = dp(10) }
             })
+        }
+
+        // Pengaturan auto-approval: pemilik memilih jenisnya sendiri.
+        val prefs = autoPrefs()
+        val until = prefs.getLong("auto_until", 0L)
+        val active = System.currentTimeMillis() <= until
+        sheet.addView(label("Auto-approval", 15f, textMain, bold = true).apply {
+            setPadding(0, dp(18), 0, dp(4))
+        })
+        sheet.addView(label(
+            if (active && until == Long.MAX_VALUE) "Aktif terus sampai kamu matikan."
+            else if (active) "Aktif sampai " + java.text.DateFormat.getTimeInstance(
+                java.text.DateFormat.SHORT).format(java.util.Date(until))
+            else "Mati. Pilih lama aktifnya untuk kartu pilihan di bawah.",
+            12f, textMuted))
+        fun durationRow(labelText: String, untilValue: Long) {
+            sheet.addView(pillButton(labelText) {
+                prefs.edit().putLong("auto_until", untilValue).apply()
+                closeApprovalPanel()
+                showApprovalPanel()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            })
+        }
+        if (active) {
+            durationRow("Matikan auto-approval", 0L)
+        } else {
+            durationRow("Nyalakan 30 menit", System.currentTimeMillis() + 30 * 60 * 1000L)
+            durationRow("Nyalakan 2 jam", System.currentTimeMillis() + 2 * 60 * 60 * 1000L)
+            durationRow("Nyalakan terus sampai dimatikan", Long.MAX_VALUE)
+        }
+        autoToggleRow(sheet, "Otomatis: setujui sekali", "auto_once")
+        autoToggleRow(sheet, "Otomatis: selalu izinkan", "auto_always")
+        autoToggleRow(sheet, "Otomatis: kartu pembayaran (hati-hati)", "auto_checkout")
+        val logArr = try { JSONArray(prefs.getString("auto_log", "[]")) } catch (_: Exception) { JSONArray() }
+        if (logArr.length() > 0) {
+            sheet.addView(label("Catatan auto-approval terakhir", 13f, textMain, bold = true).apply {
+                setPadding(0, dp(16), 0, dp(4))
+            })
+            for (i in maxOf(0, logArr.length() - 5) until logArr.length()) {
+                val e = logArr.optJSONObject(i) ?: continue
+                val time = java.text.DateFormat.getTimeInstance(
+                    java.text.DateFormat.SHORT).format(java.util.Date(e.optLong("at")))
+                sheet.addView(label(
+                    time + " · " + e.optString("kind") + " · " + e.optString("title").take(90),
+                    11f, textMuted).apply { setPadding(0, dp(3), 0, 0) })
+            }
         }
         overlay.addView(sheet)
         approvalPanel = overlay
