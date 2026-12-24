@@ -60,7 +60,8 @@ data class CardState(
     val id: String = UUID.randomUUID().toString(),
     var name: String,
     val tabs: MutableList<TabState> = mutableListOf(TabState()),
-    var activeTabId: String = ""
+    var activeTabId: String = "",
+    var used: Boolean = false
 ) {
     init {
         if (activeTabId.isBlank() && tabs.isNotEmpty()) activeTabId = tabs.first().id
@@ -70,13 +71,14 @@ data class CardState(
 
 class MainActivity : AppCompatActivity() {
 
-    private val bg = Color.parseColor("#171D1B")
-    private val cardTop = Color.parseColor("#394640")
-    private val cardBottom = Color.parseColor("#252E2B")
+    private val bg = Color.parseColor("#0D1715")
+    private val cardTop = Color.parseColor("#1B3D35")
+    private val cardBottom = Color.parseColor("#12241F")
     private val mint = Color.parseColor("#9FE8C9")
-    private val mintDark = Color.parseColor("#123528")
-    private val textMain = Color.parseColor("#EEF7F2")
-    private val textMuted = Color.parseColor("#A9BAB2")
+    private val mintDark = Color.parseColor("#12352A")
+    private val gold = Color.parseColor("#D8B36A")
+    private val textMain = Color.parseColor("#EEFAF4")
+    private val textMuted = Color.parseColor("#A9CBBD")
 
     private lateinit var root: FrameLayout
     private val cards = mutableListOf<CardState>()
@@ -85,7 +87,6 @@ class MainActivity : AppCompatActivity() {
     private var currentTabId: String? = null
     private var browserFrame: FrameLayout? = null
     private var webContainer: FrameLayout? = null
-    private var addressBar: EditText? = null
     private var tabStrip: LinearLayout? = null
     private var progressBar: ProgressBar? = null
     private var cookiePanel: View? = null
@@ -110,7 +111,7 @@ class MainActivity : AppCompatActivity() {
         val prefs = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
         val raw = prefs.getString("cards", null)
         if (raw.isNullOrBlank()) {
-            repeat(3) { i -> cards += CardState(name = "Card ${i + 1}") }
+            repeat(3) { i -> cards += CardState(name = "Card ${i + 1}", used = i == 0) }
             saveState()
             return
         }
@@ -129,18 +130,24 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 if (tabs.isEmpty()) tabs += TabState()
+                val cardName = o.optString("name", "Card ${i + 1}")
+                // Data lama belum punya tanda terpakai: card yang sudah diganti
+                // namanya dianggap terpakai. Card bawaan kosong disembunyikan
+                // di layar awal, datanya tetap disimpan dan bisa dimunculkan lagi.
+                val inferredUsed = !cardName.matches(Regex("Card \\d+"))
                 cards += CardState(
                     id = o.optString("id", UUID.randomUUID().toString()),
-                    name = o.optString("name", "Card ${i + 1}"),
+                    name = cardName,
                     tabs = tabs,
-                    activeTabId = o.optString("activeTabId", tabs.first().id)
+                    activeTabId = o.optString("activeTabId", tabs.first().id),
+                    used = o.optBoolean("used", inferredUsed)
                 )
             }
         } catch (_: Exception) {
             cards.clear()
-            repeat(3) { i -> cards += CardState(name = "Card ${i + 1}") }
+            repeat(3) { i -> cards += CardState(name = "Card ${i + 1}", used = i == 0) }
         }
-        if (cards.isEmpty()) repeat(3) { i -> cards += CardState(name = "Card ${i + 1}") }
+        if (cards.isEmpty()) repeat(3) { i -> cards += CardState(name = "Card ${i + 1}", used = i == 0) }
     }
 
     private fun saveState() {
@@ -159,6 +166,7 @@ class MainActivity : AppCompatActivity() {
                 JSONObject()
                     .put("id", card.id)
                     .put("name", card.name)
+                    .put("used", card.used)
                     .put("activeTabId", card.activeTabId)
                     .put("tabs", tabsArr)
             )
@@ -174,7 +182,7 @@ class MainActivity : AppCompatActivity() {
             intArrayOf(cardTop, cardBottom)
         ).apply {
             cornerRadius = dpF(radiusDp.toFloat())
-            setStroke(dp(1), Color.argb(46, 255, 255, 255))
+            setStroke(dp(1), Color.argb(52, 159, 232, 201))
         }
 
     private fun clayMint(radiusDp: Int = 999): GradientDrawable =
@@ -182,15 +190,6 @@ class MainActivity : AppCompatActivity() {
             GradientDrawable.Orientation.TL_BR,
             intArrayOf(Color.parseColor("#B8F4DC"), Color.parseColor("#62C9A5"))
         ).apply { cornerRadius = dpF(radiusDp.toFloat()) }
-
-    private fun sunkenField(): GradientDrawable =
-        GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            intArrayOf(Color.parseColor("#141918"), Color.parseColor("#202825"))
-        ).apply {
-            cornerRadius = dpF(999f)
-            setStroke(dp(1), Color.argb(34, 255, 255, 255))
-        }
 
     private fun label(
         text: String, size: Float, color: Int = textMain,
@@ -214,19 +213,39 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { onClick() }
         }
 
-    private fun smallTileButton(symbol: String, desc: String, onClick: () -> Unit): TextView =
-        label(symbol, 20f, textMain, bold = true).apply {
+    /** Aksen pixel kecil seperlunya, mengikuti tema ikon aplikasi. */
+    private fun pixelAccent(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(14) }
+        for (color in listOf(mint, Color.parseColor("#0A7A5C"), gold)) {
+            addView(View(this@MainActivity).apply {
+                setBackgroundColor(color)
+                layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
+                    marginEnd = dp(6)
+                }
+            })
+        }
+    }
+
+    private fun smallTileButton(
+        symbol: String, desc: String,
+        widthDp: Int = 46, heightDp: Int = 46,
+        onClick: () -> Unit
+    ): TextView =
+        label(symbol, 18f, textMain, bold = true).apply {
             gravity = Gravity.CENTER
             contentDescription = desc
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.parseColor("#343A3D"), Color.parseColor("#202527"))
+                intArrayOf(Color.parseColor("#1D3A34"), Color.parseColor("#12231F"))
             ).apply {
                 cornerRadius = dpF(16f)
-                setStroke(dp(1), Color.argb(40, 255, 255, 255))
+                setStroke(dp(1), Color.argb(52, 159, 232, 201))
             }
             elevation = dpF(6f)
-            layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+            layoutParams = LinearLayout.LayoutParams(dp(widthDp), dp(heightDp))
             isClickable = true
             isFocusable = true
             setOnClickListener { onClick() }
@@ -234,16 +253,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun tabTile(
         card: CardState, tab: TabState, active: Boolean,
-        showLabel: Boolean, onClick: () -> Unit
+        showLabel: Boolean, tileDp: Int = 58, onClick: () -> Unit
     ): View {
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(dp(68), ViewGroup.LayoutParams.WRAP_CONTENT)
-                .apply { marginEnd = dp(8) }
+            layoutParams = LinearLayout.LayoutParams(
+                dp(if (showLabel) 68 else tileDp + 4), ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(if (showLabel) 8 else 6) }
         }
         val icon = SiteIconView(this, tab.url, tab.title, active).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(58), dp(58))
+            layoutParams = LinearLayout.LayoutParams(dp(tileDp), dp(tileDp))
             elevation = dpF(7f)
             setOnClickListener { onClick() }
             setOnLongClickListener {
@@ -264,31 +284,87 @@ class MainActivity : AppCompatActivity() {
         return wrap
     }
 
-    private fun addTabTile(onClick: () -> Unit): View {
+    private fun addTabTile(tileDp: Int = 58, showLabel: Boolean = true, onClick: () -> Unit): View {
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(dp(68), ViewGroup.LayoutParams.WRAP_CONTENT)
+            layoutParams = LinearLayout.LayoutParams(
+                dp(if (showLabel) 68 else tileDp + 4), ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(if (showLabel) 0 else 2) }
         }
-        wrap.addView(label("+", 26f, mint).apply {
+        wrap.addView(label("+", if (showLabel) 26f else 20f, mint).apply {
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                cornerRadius = dpF(18f)
-                setColor(Color.parseColor("#202825"))
+                cornerRadius = dpF(if (showLabel) 18f else 13f)
+                setColor(Color.parseColor("#12241F"))
                 setStroke(dp(2), Color.argb(140, 159, 232, 201))
             }
-            layoutParams = LinearLayout.LayoutParams(dp(58), dp(58))
+            layoutParams = LinearLayout.LayoutParams(dp(tileDp), dp(tileDp))
             isClickable = true
             isFocusable = true
             contentDescription = "Tambah tab"
             setOnClickListener { onClick() }
         })
-        wrap.addView(label("Tab baru", 11f, textMuted).apply {
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(68), ViewGroup.LayoutParams.WRAP_CONTENT)
-                .apply { topMargin = dp(5) }
-        })
+        if (showLabel) {
+            wrap.addView(label("Tab baru", 11f, textMuted).apply {
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(68), ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { topMargin = dp(5) }
+            })
+        }
         return wrap
+    }
+
+    /** Kotak kecil untuk membuka situs baru di tab baru, tanpa kolom alamat tetap. */
+    private fun promptNewTab(card: CardState) {
+        val input = EditText(this).apply {
+            hint = "Ketik alamat atau kata pencarian…"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_GO
+            setSingleLine(true)
+        }
+        val quick = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(6), dp(20), dp(4))
+            addView(input)
+        }
+        lateinit var dialog: AlertDialog
+        fun open(raw: String) {
+            val url = normalizeUrl(raw)
+            if (url.isBlank()) return
+            val tab = TabState(url = url)
+            card.used = true
+            card.tabs += tab
+            card.activeTabId = tab.id
+            saveState()
+            dialog.dismiss()
+            openBrowser(card, tab)
+        }
+        for ((name, url) in listOf(
+            "Instagram" to "https://www.instagram.com/",
+            "Muse" to "https://muse.ai/",
+            "PR.SOCIAL" to "https://pr.social/"
+        )) {
+            quick.addView(label(name, 15f, mint, bold = true).apply {
+                setPadding(dp(2), dp(13), dp(2), dp(13))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { open(url) }
+            })
+        }
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Tab baru")
+            .setView(quick)
+            .setNegativeButton("Batal", null)
+            .setPositiveButton("Buka") { _, _ -> open(input.text.toString()) }
+            .create()
+        input.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_GO) {
+                open(input.text.toString())
+                true
+            } else false
+        }
+        dialog.show()
     }
 
     private fun shortTitle(tab: TabState): String {
@@ -337,17 +413,40 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         titles.addView(label("Card Browser", 27f, textMain, bold = true))
-        titles.addView(label("${cards.size} profil · sesi terpisah", 13f, textMuted).apply {
+        titles.addView(label("${cards.count { it.used }} profil terpakai · sesi terpisah", 13f, textMuted).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(4) }
         })
         header.addView(titles)
-        header.addView(label("🍪", 23f).apply {
+        // Tambah card cukup ikon kecil di atas; bawah layar tetap bersih.
+        header.addView(label("▦+", 17f, mint, bold = true).apply {
             gravity = Gravity.CENTER
-            background = clayMint(17)
+            contentDescription = "Tambah card baru, sesi baru"
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#17352E"), Color.parseColor("#101F1C"))
+            ).apply {
+                cornerRadius = dpF(14f)
+                setStroke(dp(1), Color.parseColor("#3F8A6D"))
+            }
+            elevation = dpF(6f)
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+                marginEnd = dp(8)
+            }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { addCard() }
+            setOnLongClickListener {
+                showHiddenCards()
+                true
+            }
+        })
+        header.addView(label("🍪", 20f).apply {
+            gravity = Gravity.CENTER
+            background = clayMint(14)
             elevation = dpF(7f)
-            layoutParams = LinearLayout.LayoutParams(dp(52), dp(52))
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
         })
         column.addView(header)
 
@@ -366,33 +465,55 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
+        // Hanya card terpakai yang ditampilkan. Card kosong tetap disimpan,
+        // tidak dihapus, dan bisa dimunculkan lagi lewat tekan lama ikon ▦+.
+        if (cards.none { it.used } && cards.isNotEmpty()) {
+            cards.first().used = true
+            saveState()
+        }
         cards.forEachIndexed { index, card ->
-            column.addView(cardView(card, index))
+            if (card.used) column.addView(cardView(card, index))
         }
 
-        column.addView(pillButton("+  Tambah card baru · sesi baru") {
-            val card = CardState(name = "Card ${cards.size + 1}")
-            cards += card
-            saveState()
-            showHome()
-            Toast.makeText(this, "Card baru dibuat, sesinya beda.", Toast.LENGTH_SHORT).show()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(18) }
-        })
-
         column.addView(label(
-            "Tekan lama ikon tab untuk menutup tab. Cookie header adalah kunci login, jangan dibagikan.",
-            12f, textMuted
+            "Tekan ikon ▦+ di atas untuk card sesi baru. Tekan lama ikon itu untuk memunculkan card tersembunyi.",
+            11f, textMuted
         ).apply {
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(16) }
+            ).apply { topMargin = dp(20) }
         })
 
         root.addView(scroll)
+    }
+
+    private fun addCard() {
+        val nextNumber = (cards.mapNotNull {
+            Regex("Card (\\d+)").matchEntire(it.name)?.groupValues?.get(1)?.toIntOrNull()
+        }.maxOrNull() ?: cards.size) + 1
+        val card = CardState(name = "Card $nextNumber", used = true)
+        cards += card
+        saveState()
+        showHome()
+        Toast.makeText(this, "Card baru dibuat, sesinya beda.", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showHiddenCards() {
+        val hidden = cards.filter { !it.used }
+        if (hidden.isEmpty()) {
+            Toast.makeText(this, "Tidak ada card tersembunyi.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Munculkan card tersembunyi")
+            .setItems(hidden.map { it.name }.toTypedArray()) { _, which ->
+                hidden[which].used = true
+                saveState()
+                showHome()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
     }
 
     private fun cardView(card: CardState, index: Int): View {
@@ -415,7 +536,7 @@ class MainActivity : AppCompatActivity() {
         }
         header.addView(label(card.name, 19f, textMain, bold = true))
         // Pensil kecil tanpa lingkaran
-        header.addView(label("✎", 15f, Color.parseColor("#C7D5CE")).apply {
+        header.addView(label("✎", 15f, gold).apply {
             setPadding(dp(8), dp(2), dp(8), dp(2))
             contentDescription = "Edit nama ${card.name}"
             isClickable = true
@@ -455,15 +576,10 @@ class MainActivity : AppCompatActivity() {
                 openBrowser(card, tab)
             })
         }
-        strip.addView(addTabTile {
-            val tab = TabState()
-            card.tabs += tab
-            card.activeTabId = tab.id
-            saveState()
-            openBrowser(card, tab)
-        })
+        strip.addView(addTabTile { promptNewTab(card) })
         stripScroll.addView(strip)
         box.addView(stripScroll)
+        box.addView(pixelAccent())
         return box
     }
 
@@ -482,6 +598,7 @@ class MainActivity : AppCompatActivity() {
                 val name = input.text.toString().trim()
                 if (name.isNotEmpty()) {
                     card.name = name
+                    card.used = true
                     saveState()
                     if (currentCardId == null) showHome()
                 }
@@ -535,6 +652,7 @@ class MainActivity : AppCompatActivity() {
                 .show()
             return
         }
+        card.used = true
         currentCardId = card.id
         currentTabId = tab.id
         card.activeTabId = tab.id
@@ -546,98 +664,65 @@ class MainActivity : AppCompatActivity() {
         browserFrame = frame
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(10))
         }
 
+        // Satu baris atas ramping: card, ikon tab, tambah, home, refresh.
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
         }
-        top.addView(smallTileButton("⌂", "Kembali ke daftar card") {
-            syncCurrentTab()
-            showHome()
-        })
         val titleBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { marginStart = dp(10); marginEnd = dp(10) }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(8) }
         }
-        titleBox.addView(label(card.name, 17f, textMain, bold = true))
-        titleBox.addView(label("Sesi card ini saja", 11f, textMuted))
+        titleBox.addView(label(card.name, 15f, textMain, bold = true).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        titleBox.addView(label("Sesi ini saja", 10f, textMuted))
         top.addView(titleBox)
-        top.addView(smallTileButton("↻", "Muat ulang") {
+
+        val stripScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        tabStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        stripScroll.addView(tabStrip)
+        top.addView(stripScroll)
+        refreshTabStrip()
+
+        top.addView(smallTileButton("⌂", "Kembali ke daftar card", 34, 38) {
+            syncCurrentTab()
+            showHome()
+        }.apply {
+            (layoutParams as LinearLayout.LayoutParams).marginStart = dp(6)
+        })
+        top.addView(smallTileButton("↻", "Muat ulang", 34, 38) {
             webViews[currentTabId]?.reload()
+        }.apply {
+            (layoutParams as LinearLayout.LayoutParams).marginStart = dp(6)
         })
         column.addView(top)
-
-        val addressRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(10) }
-        }
-        addressRow.addView(smallTileButton("‹", "Kembali") {
-            val wv = webViews[currentTabId]
-            if (wv?.canGoBack() == true) wv.goBack()
-        })
-        addressBar = EditText(this).apply {
-            hint = "Cari atau ketik alamat…"
-            setHintTextColor(Color.parseColor("#91A49A"))
-            setTextColor(textMain)
-            textSize = 14f
-            maxLines = 1
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            imeOptions = EditorInfo.IME_ACTION_GO
-            background = sunkenField()
-            setPadding(dp(17), dp(12), dp(17), dp(12))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { marginStart = dp(8); marginEnd = dp(8) }
-            setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_GO) {
-                    navigateTo(text.toString())
-                    true
-                } else false
-            }
-        }
-        addressRow.addView(addressBar)
-        addressRow.addView(smallTileButton("›", "Maju") {
-            val wv = webViews[currentTabId]
-            if (wv?.canGoForward() == true) wv.goForward()
-        })
-        column.addView(addressRow)
 
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progress = 0
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(3)
-            ).apply { topMargin = dp(6) }
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(2)
+            )
         }
         column.addView(progressBar)
 
-        val stripScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
-        }
-        tabStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        stripScroll.addView(tabStrip)
-        column.addView(stripScroll)
-        refreshTabStrip()
-
+        // Halaman website penuh selebar layar, tanpa margin/bingkai bulat.
         val container = FrameLayout(this).apply {
-            background = GradientDrawable().apply {
-                cornerRadius = dpF(22f)
-                setColor(Color.WHITE)
-            }
-            clipToOutline = true
-            elevation = dpF(8f)
+            setBackgroundColor(Color.WHITE)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-            ).apply { topMargin = dp(8) }
+            )
         }
         webContainer = container
         column.addView(container)
@@ -653,17 +738,13 @@ class MainActivity : AppCompatActivity() {
         val strip = tabStrip ?: return
         strip.removeAllViews()
         for (tab in card.tabs) {
-            strip.addView(tabTile(card, tab, tab.id == currentTabId, showLabel = false) {
+            strip.addView(tabTile(
+                card, tab, tab.id == currentTabId, showLabel = false, tileDp = 38
+            ) {
                 if (tab.id != currentTabId) openBrowser(card, tab)
             })
         }
-        strip.addView(addTabTile {
-            val tab = TabState()
-            card.tabs += tab
-            card.activeTabId = tab.id
-            saveState()
-            openBrowser(card, tab)
-        })
+        strip.addView(addTabTile(tileDp = 38, showLabel = false) { promptNewTab(card) })
     }
 
     private fun syncCurrentTab() {
@@ -673,16 +754,6 @@ class MainActivity : AppCompatActivity() {
         if (!url.isNullOrBlank() && !url.startsWith("data:")) tab.url = url
         if (!wv.title.isNullOrBlank()) tab.title = wv.title!!
         saveState()
-    }
-
-    private fun navigateTo(raw: String) {
-        val tab = currentTab() ?: return
-        val wv = webViews[tab.id] ?: return
-        val url = normalizeUrl(raw)
-        if (url.isBlank()) return
-        tab.url = url
-        saveState()
-        wv.loadUrl(url)
     }
 
     private fun normalizeUrl(raw: String): String {
@@ -701,14 +772,14 @@ class MainActivity : AppCompatActivity() {
     private fun startPageHtml(): String = """
         <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
         <style>
-        body{font-family:sans-serif;background:#171d1b;color:#eef7f2;margin:0;padding:28px 20px}
-        h1{font-size:25px;margin:0 0 6px} p{color:#a9bab2;margin:0 0 24px}
-        a{display:block;background:#2c3632;color:#eef7f2;text-decoration:none;
+        body{font-family:sans-serif;background:#0d1715;color:#eefaf4;margin:0;padding:28px 20px}
+        h1{font-size:25px;margin:0 0 6px} p{color:#a9cbbd;margin:0 0 24px}
+        a{display:block;background:#17352e;color:#eefaf4;text-decoration:none;
           padding:18px;border-radius:20px;margin:12px 0;font-weight:700;
           box-shadow:0 8px 18px rgba(0,0,0,.35)}
         span{color:#9fe8c9}
         </style></head><body>
-        <h1>Tab baru</h1><p>Pilih situs atau ketik alamat di atas.</p>
+        <h1>Tab baru</h1><p>Pilih situs, atau tekan tombol + untuk alamat lain.</p>
         <a href="https://www.instagram.com/"><span>●</span>&nbsp; Instagram</a>
         <a href="https://muse.ai/"><span>●</span>&nbsp; Muse</a>
         <a href="https://pr.social/"><span>●</span>&nbsp; PR.SOCIAL</a>
@@ -853,9 +924,6 @@ class MainActivity : AppCompatActivity() {
         if (!view?.title.isNullOrBlank()) tab.title = view!!.title!!
         saveState()
         if (currentCardId == card.id && currentTabId == tab.id) {
-            if (!url.isNullOrBlank() && !url.startsWith("data:")) {
-                if (addressBar?.hasFocus() != true) addressBar?.setText(url)
-            }
             refreshTabStrip()
         }
     }
@@ -872,7 +940,6 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
-        addressBar?.setText(if (tab.url.startsWith("data:")) "" else tab.url)
     }
 
     private fun startDownload(
@@ -914,15 +981,15 @@ class MainActivity : AppCompatActivity() {
     // ---------- Tombol cookie melayang di dalam halaman website ----------
     @SuppressLint("ClickableViewAccessibility")
     private fun addFloatingCookieButton(frame: FrameLayout) {
-        val button = label("🍪", 22f).apply {
+        val button = label("🍪", 20f).apply {
             gravity = Gravity.CENTER
             contentDescription = "Lihat cookie tab ini"
-            background = clayMint(18)
+            background = clayMint(999)
             elevation = dpF(10f)
-            layoutParams = FrameLayout.LayoutParams(dp(54), dp(54)).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(44), dp(44)).apply {
                 gravity = Gravity.BOTTOM or Gravity.END
-                marginEnd = dp(18)
-                bottomMargin = dp(28)
+                marginEnd = dp(14)
+                bottomMargin = dp(58)
             }
         }
         var downRawX = 0f
@@ -1053,7 +1120,7 @@ class MainActivity : AppCompatActivity() {
                     orientation = LinearLayout.VERTICAL
                     background = GradientDrawable(
                         GradientDrawable.Orientation.TL_BR,
-                        intArrayOf(Color.parseColor("#303A36"), Color.parseColor("#232B28"))
+                        intArrayOf(Color.parseColor("#1D3A34"), Color.parseColor("#142A24"))
                     ).apply {
                         cornerRadius = dpF(16f)
                         setStroke(dp(1), Color.argb(34, 255, 255, 255))

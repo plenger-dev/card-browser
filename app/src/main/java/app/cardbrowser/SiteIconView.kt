@@ -54,21 +54,14 @@ class SiteIconView(
         super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
-        val pad = dp(3f)
+        val pad = dp(2f)
         val rect = RectF(pad, pad, w - pad, h - pad)
         val radius = min(w, h) * 0.30f
-
-        // Bayangan tile
-        fillPaint.color = Color.argb(150, 0, 0, 0)
-        canvas.drawRoundRect(
-            RectF(rect.left, rect.top + dp(4f), rect.right, rect.bottom + dp(4f)),
-            radius, radius, fillPaint
-        )
 
         // Badan tile gelap timbul
         tilePaint.shader = LinearGradient(
             rect.left, rect.top, rect.right, rect.bottom,
-            intArrayOf(Color.parseColor("#3A4245"), Color.parseColor("#22282B"), Color.parseColor("#191E20")),
+            intArrayOf(Color.parseColor("#213F38"), Color.parseColor("#152822"), Color.parseColor("#101F1C")),
             floatArrayOf(0f, 0.55f, 1f),
             Shader.TileMode.CLAMP
         )
@@ -78,7 +71,7 @@ class SiteIconView(
         // Garis cahaya tepi atas + cincin mint bila tab aktif
         strokePaint.strokeWidth = if (active) dp(2.4f) else dp(1f)
         strokePaint.color = if (active) Color.parseColor("#9FE8C9")
-        else Color.argb(70, 255, 255, 255)
+        else Color.argb(80, 159, 232, 201)
         canvas.drawRoundRect(rect, radius, radius, strokePaint)
 
         val cx = w / 2f
@@ -97,8 +90,8 @@ class SiteIconView(
         size: Float, color: Int
     ) {
         textPaint.textSize = size
-        textPaint.color = Color.argb(170, 0, 0, 0)
-        canvas.drawText(text, cx + dp(1.6f), cy + size * 0.36f + dp(2f), textPaint)
+        textPaint.color = Color.argb(130, 0, 0, 0)
+        canvas.drawText(text, cx + dp(1f), cy + size * 0.36f + dp(1.3f), textPaint)
         textPaint.color = color
         canvas.drawText(text, cx, cy + size * 0.36f, textPaint)
     }
@@ -108,9 +101,9 @@ class SiteIconView(
         val r = RectF(cx - box / 2, cy - box / 2, cx + box / 2, cy + box / 2)
         strokePaint.strokeWidth = s * 0.065f
         // Bayangan logo
-        strokePaint.color = Color.argb(160, 0, 0, 0)
+        strokePaint.color = Color.argb(120, 0, 0, 0)
         canvas.save()
-        canvas.translate(dp(1.6f), dp(2.2f))
+        canvas.translate(dp(1f), dp(1.4f))
         canvas.drawRoundRect(r, box * 0.30f, box * 0.30f, strokePaint)
         canvas.drawCircle(cx, cy, box * 0.21f, strokePaint)
         canvas.restore()
@@ -157,9 +150,9 @@ class SiteIconView(
         }
         strokePaint.strokeCap = Paint.Cap.ROUND
         strokePaint.strokeWidth = s * 0.115f
-        strokePaint.color = Color.argb(170, 0, 0, 0)
+        strokePaint.color = Color.argb(130, 0, 0, 0)
         canvas.save()
-        canvas.translate(dp(1.6f), dp(2.4f))
+        canvas.translate(dp(1f), dp(1.4f))
         canvas.drawPath(path, strokePaint)
         canvas.restore()
         strokePaint.color = Color.parseColor("#0082FB")
@@ -171,8 +164,8 @@ class SiteIconView(
         // PR putih, titik oranye
         textPaint.textSize = s * 0.38f
         val prWidth = textPaint.measureText("PR")
-        textPaint.color = Color.argb(170, 0, 0, 0)
-        canvas.drawText("PR", cx - s * 0.045f + dp(1.6f), cy + s * 0.14f + dp(2f), textPaint)
+        textPaint.color = Color.argb(130, 0, 0, 0)
+        canvas.drawText("PR", cx - s * 0.045f + dp(1f), cy + s * 0.14f + dp(1.3f), textPaint)
         textPaint.color = Color.WHITE
         canvas.drawText("PR", cx - s * 0.045f, cy + s * 0.14f, textPaint)
         fillPaint.color = Color.parseColor("#FF7A1A")

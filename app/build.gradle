@@ -11,8 +11,8 @@ android {
         applicationId "app.cardbrowser"
         minSdk 26
         targetSdk 35
-        versionCode 1
-        versionName "0.1.0"
+        versionCode 3
+        versionName "0.1.2"
     }
 
     buildTypes {
@@ -36,3 +36,78 @@ dependencies {
     implementation "androidx.appcompat:appcompat:1.7.0"
     implementation "androidx.webkit:webkit:1.12.1"
 }
+
+// Ikon aplikasi dari gambar utuh pilihan pemilik. Berkas gambar disimpan
+// sebagai teks base64 supaya bisa di-push, lalu dirakit jadi PNG mipmap
+// saat build. Gambar tidak dipotong; hanya diubah ukurannya.
+def launcherIconResDir = layout.buildDirectory.dir("generated/launcher-icon-res")
+def launcherIconSource = layout.projectDirectory.file("icon/launcher.jpg.b64")
+
+tasks.register("generateLauncherIcon") {
+    inputs.file(launcherIconSource)
+    outputs.dir(launcherIconResDir)
+    doLast {
+        def outDir = launcherIconResDir.get().asFile
+        def encoded = launcherIconSource.asFile.text.replaceAll("\\s", "")
+        def bytes = java.util.Base64.decoder.decode(encoded)
+        def image = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(bytes))
+        def densities = [
+            "mipmap-mdpi": 48, "mipmap-hdpi": 72, "mipmap-xhdpi": 96,
+            "mipmap-xxhdpi": 144, "mipmap-xxxhdpi": 192
+        ]
+        densities.each { folder, size ->
+            def dir = new File(outDir, folder)
+            dir.mkdirs()
+            def scaled = new java.awt.image.BufferedImage(size, size, java.awt.image.BufferedImage.TYPE_INT_RGB)
+            def g = scaled.createGraphics()
+            g.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION,
+                java.awt.RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+            g.drawImage(image, 0, 0, size, size, null)
+            g.dispose()
+            javax.imageio.ImageIO.write(scaled, "png", new File(dir, "ic_launcher.png"))
+            javax.imageio.ImageIO.write(scaled, "png", new File(dir, "ic_launcher_round.png"))
+        }
+        def fgDir = new File(outDir, "mipmap-xxxhdpi")
+        // Gambar utuh diberi ruang aman di tengah supaya masker ikon
+        // adaptif tidak memotong pinggirannya.
+        def fg = new java.awt.image.BufferedImage(432, 432, java.awt.image.BufferedImage.TYPE_INT_RGB)
+        def fgGraphics = fg.createGraphics()
+        fgGraphics.color = new java.awt.Color(0x0A, 0x7A, 0x5C)
+        fgGraphics.fillRect(0, 0, 432, 432)
+        fgGraphics.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION,
+            java.awt.RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+        fgGraphics.drawImage(image, 72, 72, 288, 288, null)
+        fgGraphics.dispose()
+        javax.imageio.ImageIO.write(fg, "png", new File(fgDir, "ic_launcher_foreground.png"))
+        def anyDir = new File(outDir, "mipmap-anydpi-v26")
+        anyDir.mkdirs()
+        def adaptive = """<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+</adaptive-icon>
+"""
+        new File(anyDir, "ic_launcher.xml").text = adaptive
+        new File(anyDir, "ic_launcher_round.xml").text = adaptive
+        def valuesDir = new File(outDir, "values")
+        valuesDir.mkdirs()
+        new File(valuesDir, "ic_launcher_colors.xml").text = """<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#0A7A5C</color>
+</resources>
+"""
+    }
+}
+
+android {
+    sourceSets {
+        main {
+            res.srcDir(launcherIconResDir)
+        }
+    }
+}
+
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Resources") }
+    .configureEach { dependsOn("generateLauncherIcon") }
+tasks.matching { it.name.startsWith("package") && it.name.endsWith("Resources") }
+    .configureEach { dependsOn("generateLauncherIcon") }
