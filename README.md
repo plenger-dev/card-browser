@@ -2,7 +2,11 @@
 
 Browser Android multi-profil untuk pemakaian pribadi. Versi 2 memakai
 nama paket `app.cardbrowser2`, jadi bisa terpasang berdampingan dengan
-Card Browser lama tanpa menghapus sesi di aplikasi lama.
+Card Browser lama tanpa menghapus sesi di aplikasi lama. Build GitHub
+adalah versi release bertanda tangan kunci tetap dari rahasia repo
+(`RELEASE_KEYSTORE_BASE64`, `RELEASE_KEYSTORE_PASSWORD`,
+`RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`), jadi update release
+berikutnya bisa dipasang menimpa.
 
 - Awalnya 3 card, tiap card punya sesi login terpisah. Layar awal hanya
   menampilkan card terpakai; card kosong disembunyikan tanpa dihapus dan
