@@ -63,17 +63,17 @@ class SiteIconView(
         // Badan tile gelap timbul
         tilePaint.shader = LinearGradient(
             rect.left, rect.top, rect.right, rect.bottom,
-            intArrayOf(Color.parseColor("#213F38"), Color.parseColor("#152822"), Color.parseColor("#101F1C")),
+            intArrayOf(Color.parseColor("#1A1A1A"), Color.parseColor("#101010"), Color.parseColor("#0A0A0A")),
             floatArrayOf(0f, 0.55f, 1f),
             Shader.TileMode.CLAMP
         )
         canvas.drawRoundRect(rect, radius, radius, tilePaint)
         tilePaint.shader = null
 
-        // Garis cahaya tepi atas + cincin mint bila tab aktif
+        // Garis cahaya tepi atas + cincin putih bila tab aktif
         strokePaint.strokeWidth = if (active) dp(2.4f) else dp(1f)
-        strokePaint.color = if (active) Color.parseColor("#9FE8C9")
-        else Color.argb(80, 159, 232, 201)
+        strokePaint.color = if (active) Color.WHITE
+        else Color.argb(90, 255, 255, 255)
         canvas.drawRoundRect(rect, radius, radius, strokePaint)
 
         val cx = w / 2f
@@ -93,8 +93,8 @@ class SiteIconView(
             canvas.drawBitmap(avatar, src, rect, fillPaint)
             canvas.restore()
             strokePaint.strokeWidth = if (active) dp(2.4f) else dp(1f)
-            strokePaint.color = if (active) Color.parseColor("#9FE8C9")
-            else Color.argb(80, 159, 232, 201)
+            strokePaint.color = if (active) Color.WHITE
+            else Color.argb(90, 255, 255, 255)
             canvas.drawRoundRect(rect, radius, radius, strokePaint)
             return
         }
@@ -199,7 +199,7 @@ class SiteIconView(
     private fun drawLetter(canvas: Canvas, cx: Float, cy: Float, s: Float) {
         val source = title.ifBlank { host().removePrefix("www.") }
         val letter = source.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "?"
-        shadowedText(canvas, letter, cx, cy, s * 0.42f, Color.parseColor("#DCE9E2"))
+        shadowedText(canvas, letter, cx, cy, s * 0.42f, Color.parseColor("#F5F5F5"))
     }
 }
 
@@ -238,22 +238,22 @@ class NavIconView(
         val radius = min(w, h) * 0.34f
         bgPaint.shader = LinearGradient(
             rect.left, rect.top, rect.right, rect.bottom,
-            intArrayOf(Color.parseColor("#23453C"), Color.parseColor("#13261F")),
+            intArrayOf(Color.parseColor("#1A1A1A"), Color.parseColor("#101010")),
             null, Shader.TileMode.CLAMP
         )
         canvas.drawRoundRect(rect, radius, radius, bgPaint)
         bgPaint.shader = null
         strokePaint.strokeWidth = dp(1f)
-        strokePaint.color = Color.argb(90, 159, 232, 201)
+        strokePaint.color = Color.argb(90, 255, 255, 255)
         canvas.drawRoundRect(rect, radius, radius, strokePaint)
 
         val cx = w / 2f
         val cy = h / 2f
         val s = min(w, h)
-        val main = if (enabledLook) Color.parseColor("#EEFAF4")
-        else Color.argb(90, 238, 250, 244)
-        val accent = if (enabledLook) Color.parseColor("#9FE8C9")
-        else Color.argb(90, 159, 232, 201)
+        val main = if (enabledLook) Color.parseColor("#FFFFFF")
+        else Color.argb(90, 255, 255, 255)
+        val accent = if (enabledLook) Color.WHITE
+        else Color.argb(90, 255, 255, 255)
         strokePaint.strokeWidth = s * 0.085f
         when (kind) {
             "home" -> {

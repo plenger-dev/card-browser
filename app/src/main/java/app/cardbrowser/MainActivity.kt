@@ -2,6 +2,7 @@ package app.cardbrowser
 
 import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.app.Dialog
 import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -25,9 +26,11 @@ import android.os.Message
 import android.text.InputType
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.WindowManager
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
 import android.webkit.GeolocationPermissions
@@ -50,6 +53,7 @@ import android.widget.Toast
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -66,7 +70,8 @@ import kotlin.math.abs
 data class TabState(
     val id: String = UUID.randomUUID().toString(),
     var url: String = "",
-    var title: String = "Tab baru"
+    var title: String = "Tab baru",
+    var desktopMode: Boolean = false
 )
 
 data class CardState(
@@ -99,14 +104,18 @@ data class ApprovalCard(
 
 class MainActivity : AppCompatActivity() {
 
-    private val bg = Color.parseColor("#0D1715")
-    private val cardTop = Color.parseColor("#1B3D35")
-    private val cardBottom = Color.parseColor("#12241F")
-    private val mint = Color.parseColor("#9FE8C9")
-    private val mintDark = Color.parseColor("#12352A")
-    private val gold = Color.parseColor("#D8B36A")
-    private val textMain = Color.parseColor("#EEFAF4")
-    private val textMuted = Color.parseColor("#A9CBBD")
+    // Tema hitam aman: aksen hanya putih/abu-abu. Warna status perisai
+    // approval dan logo situs (mis. M biru Muse) tetap warna aslinya.
+    private val bg = Color.parseColor("#000000")
+    private val surface = Color.parseColor("#0A0A0A")
+    private val surfaceRaised = Color.parseColor("#141414")
+    private val chip = Color.parseColor("#262626")
+    private val border = Color.parseColor("#262626")
+    private val accent = Color.WHITE
+    private val accentDark = Color.BLACK
+    private val warning = Color.parseColor("#D6D6D6")
+    private val textMain = Color.WHITE
+    private val textMuted = Color.parseColor("#A3A3A3")
 
     private lateinit var root: FrameLayout
     private val cards = mutableListOf<CardState>()
@@ -135,7 +144,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private var fileCallback: ValueCallback<Array<Uri>>? = null
-    private var addressLabel: TextView? = null
     private var backButton: View? = null
     private var forwardButton: View? = null
     private var pendingAvatarCardId: String? = null
@@ -149,6 +157,14 @@ class MainActivity : AppCompatActivity() {
     private val documentPicker = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris -> deliverFileChooser(uris) }
+    private var pendingCameraUri: Uri? = null
+    private val cameraLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val uri = pendingCameraUri
+        pendingCameraUri = null
+        deliverFileChooser(if (success && uri != null) listOf(uri) else emptyList())
+    }
     private val avatarPicker = registerForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -156,12 +172,22 @@ class MainActivity : AppCompatActivity() {
         pendingAvatarCardId = null
         if (uri != null && cardId != null) {
             val card = cards.firstOrNull { it.id == cardId }
-            if (card != null && saveAvatarFromUri(card, uri)) {
+            if (card != null) {
+                val oldManual = card.avatarManual
+                val oldSource = card.avatarSource
+                // Tandai manual SEBELUM menyimpan supaya deteksi otomatis
+                // yang sedang berjalan tidak menimpa pilihan pemilik.
                 card.avatarManual = true
                 card.avatarSource = ""
-                saveState()
-                Toast.makeText(this, "Avatar ${card.name} diganti.", Toast.LENGTH_SHORT).show()
-                refreshCurrentUi()
+                if (saveAvatarFromUri(card, uri)) {
+                    saveState(durable = true)
+                    Toast.makeText(this, "Avatar ${card.name} diganti.", Toast.LENGTH_SHORT).show()
+                    refreshCurrentUi()
+                } else {
+                    card.avatarManual = oldManual
+                    card.avatarSource = oldSource
+                    Toast.makeText(this, "Foto avatar gagal disimpan.", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -205,7 +231,8 @@ class MainActivity : AppCompatActivity() {
                     tabs += TabState(
                         id = t.optString("id", UUID.randomUUID().toString()),
                         url = t.optString("url", ""),
-                        title = t.optString("title", "Tab baru")
+                        title = t.optString("title", "Tab baru"),
+                        desktopMode = t.optBoolean("desktopMode", false)
                     )
                 }
                 if (tabs.isEmpty()) tabs += TabState()
@@ -230,9 +257,18 @@ class MainActivity : AppCompatActivity() {
             repeat(3) { i -> cards += CardState(name = "Card ${i + 1}", used = i == 0) }
         }
         if (cards.isEmpty()) repeat(3) { i -> cards += CardState(name = "Card ${i + 1}", used = i == 0) }
+        var recoveredAvatar = false
+        for (card in cards) {
+            val fallback = File(filesDir, "avatar_${card.id}.png")
+            if (card.avatarPath.isBlank() && fallback.isFile) {
+                card.avatarPath = fallback.absolutePath
+                recoveredAvatar = true
+            }
+        }
+        if (recoveredAvatar) saveState(durable = true)
     }
 
-    private fun saveState() {
+    private fun saveState(durable: Boolean = false) {
         val arr = JSONArray()
         for (card in cards) {
             val tabsArr = JSONArray()
@@ -242,6 +278,7 @@ class MainActivity : AppCompatActivity() {
                         .put("id", tab.id)
                         .put("url", tab.url)
                         .put("title", tab.title)
+                        .put("desktopMode", tab.desktopMode)
                 )
             }
             arr.put(
@@ -256,35 +293,80 @@ class MainActivity : AppCompatActivity() {
                     .put("tabs", tabsArr)
             )
         }
-        getSharedPreferences("card_browser", Context.MODE_PRIVATE)
-            .edit().putString("cards", arr.toString()).apply()
+        val editor = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
+            .edit().putString("cards", arr.toString())
+        // Avatar harus tahan app ditutup paksa: commit, bukan apply async.
+        if (durable) editor.commit() else editor.apply()
     }
 
     // ---------- Avatar akun per card ----------
+    private fun avatarFile(card: CardState): File = File(filesDir, "avatar_${card.id}.png")
+
     private fun avatarBitmap(card: CardState): Bitmap? {
-        avatarBitmaps[card.id]?.let { return it }
-        if (card.avatarPath.isBlank()) return null
-        val bmp = try {
-            BitmapFactory.decodeFile(card.avatarPath)
-        } catch (_: Exception) {
-            null
-        } ?: return null
-        avatarBitmaps[card.id] = bmp
-        return bmp
+        avatarBitmaps[card.id]?.takeIf { !it.isRecycled }?.let { return it }
+        // Pulihkan path bila preferensi lama kehilangan avatarPath padahal
+        // file avatar card ini masih ada di penyimpanan internal.
+        val fallback = avatarFile(card)
+        if (card.avatarPath.isBlank() && fallback.isFile) {
+            card.avatarPath = fallback.absolutePath
+            saveState(durable = true)
+        }
+        val candidates = listOf(card.avatarPath, fallback.absolutePath)
+            .filter { it.isNotBlank() }.distinct()
+        for (path in candidates) {
+            val bmp = try {
+                BitmapFactory.decodeFile(path)
+            } catch (_: Exception) {
+                null
+            }
+            if (bmp != null) {
+                if (card.avatarPath != path) {
+                    card.avatarPath = path
+                    saveState(durable = true)
+                }
+                avatarBitmaps[card.id] = bmp
+                return bmp
+            }
+        }
+        // Jangan hapus avatarPath/manual hanya karena decode sesaat gagal;
+        // UI boleh jatuh ke ikon M, tetapi data pemilik tidak dibuang.
+        return null
     }
 
     private fun saveAvatarBitmap(card: CardState, source: Bitmap): Boolean {
         return try {
+            if (source.width <= 0 || source.height <= 0) return false
             val side = minOf(source.width, source.height)
             val square = Bitmap.createBitmap(
                 source, (source.width - side) / 2, (source.height - side) / 2, side, side
             )
             val scaled = Bitmap.createScaledBitmap(square, 256, 256, true)
-            val file = File(filesDir, "avatar_${card.id}.png")
-            FileOutputStream(file).use { out ->
-                scaled.compress(Bitmap.CompressFormat.PNG, 100, out)
+            val target = avatarFile(card)
+            val temp = File(filesDir, "avatar_${card.id}.tmp.png")
+            // Tulis ke file sementara lalu ganti atomik. Cara lama menimpa
+            // PNG aktif langsung; bila proses mati di tengah, file rusak
+            // dan avatar hilang diam-diam saat cache bitmap kosong.
+            FileOutputStream(temp).use { out ->
+                if (!scaled.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                    temp.delete()
+                    return false
+                }
+                out.flush()
+                out.channel.force(true)
             }
-            card.avatarPath = file.absolutePath
+            if (BitmapFactory.decodeFile(temp.absolutePath) == null) {
+                temp.delete()
+                return false
+            }
+            if (target.exists() && !target.delete()) {
+                temp.delete()
+                return false
+            }
+            if (!temp.renameTo(target)) {
+                temp.delete()
+                return false
+            }
+            card.avatarPath = target.absolutePath
             avatarBitmaps[card.id] = scaled
             true
         } catch (_: Exception) {
@@ -294,8 +376,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun saveAvatarFromUri(card: CardState, uri: Uri): Boolean {
         return try {
+            // Foto galeri bisa sangat besar. Decode penuh dapat gagal/OOM;
+            // baca ukuran dulu lalu downsample sebelum dipotong persegi.
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            } ?: return false
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= 512 &&
+                bounds.outHeight / (sample * 2) >= 512
+            ) sample *= 2
+            val options = BitmapFactory.Options().apply { inSampleSize = sample }
             val bmp = contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it)
+                BitmapFactory.decodeStream(it, null, options)
             } ?: return false
             saveAvatarBitmap(card, bmp)
         } catch (_: Exception) {
@@ -324,20 +418,20 @@ class MainActivity : AppCompatActivity() {
         setOnClickListener { onClick() }
     }
 
-    // ---------- Pembantu tampilan clay 3D ----------
-    private fun clayCard(radiusDp: Int = 26): GradientDrawable =
+    // ---------- Pembantu tampilan hitam ----------
+    private fun clayCard(radiusDp: Int = 20): GradientDrawable =
         GradientDrawable(
             GradientDrawable.Orientation.TL_BR,
-            intArrayOf(cardTop, cardBottom)
+            intArrayOf(surfaceRaised, surface)
         ).apply {
             cornerRadius = dpF(radiusDp.toFloat())
-            setStroke(dp(1), Color.argb(52, 159, 232, 201))
+            setStroke(dp(1), border)
         }
 
     private fun clayMint(radiusDp: Int = 999): GradientDrawable =
         GradientDrawable(
             GradientDrawable.Orientation.TL_BR,
-            intArrayOf(Color.parseColor("#B8F4DC"), Color.parseColor("#62C9A5"))
+            intArrayOf(Color.WHITE, Color.parseColor("#D9D9D9"))
         ).apply { cornerRadius = dpF(radiusDp.toFloat()) }
 
     private fun label(
@@ -352,11 +446,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pillButton(text: String, onClick: () -> Unit): TextView =
-        label(text, 15f, mintDark, bold = true).apply {
+        label(text, 14f, accentDark, bold = true).apply {
             gravity = Gravity.CENTER
             background = clayMint()
-            elevation = dpF(7f)
-            setPadding(dp(18), dp(14), dp(18), dp(14))
+            elevation = dpF(2f)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
             isClickable = true
             isFocusable = true
             setOnClickListener { onClick() }
@@ -368,7 +462,7 @@ class MainActivity : AppCompatActivity() {
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(14) }
-        for (color in listOf(mint, Color.parseColor("#0A7A5C"), gold)) {
+        for (color in listOf(Color.WHITE, Color.parseColor("#737373"), Color.parseColor("#404040"))) {
             addView(View(this@MainActivity).apply {
                 setBackgroundColor(color)
                 layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
@@ -388,12 +482,12 @@ class MainActivity : AppCompatActivity() {
             contentDescription = desc
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.parseColor("#1D3A34"), Color.parseColor("#12231F"))
+                intArrayOf(surfaceRaised, surface)
             ).apply {
-                cornerRadius = dpF(16f)
-                setStroke(dp(1), Color.argb(52, 159, 232, 201))
+                cornerRadius = dpF(14f)
+                setStroke(dp(1), border)
             }
-            elevation = dpF(6f)
+            elevation = dpF(2f)
             layoutParams = LinearLayout.LayoutParams(dp(widthDp), dp(heightDp))
             isClickable = true
             isFocusable = true
@@ -402,14 +496,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun tabTile(
         card: CardState, tab: TabState, active: Boolean,
-        showLabel: Boolean, tileDp: Int = 58, onClick: () -> Unit
+        showLabel: Boolean, tileDp: Int = 44, onClick: () -> Unit
     ): View {
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
-                dp(if (showLabel) 68 else tileDp + 4), ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(if (showLabel) 8 else 6) }
+                dp(if (showLabel) 52 else tileDp), ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(if (showLabel) 6 else 4) }
         }
         val isMuseTab = hostOf(tab.url).contains("muse.ai") ||
             tab.title.equals("Muse", true)
@@ -418,7 +512,7 @@ class MainActivity : AppCompatActivity() {
             avatar = if (isMuseTab) avatarBitmap(card) else null
         ).apply {
             layoutParams = LinearLayout.LayoutParams(dp(tileDp), dp(tileDp))
-            elevation = dpF(7f)
+            elevation = dpF(2f)
             setOnClickListener { onClick() }
             setOnLongClickListener {
                 if (isMuseTab) showMuseTabMenu(card, tab) else confirmCloseTab(card, tab)
@@ -427,31 +521,32 @@ class MainActivity : AppCompatActivity() {
         }
         wrap.addView(icon)
         if (showLabel) {
-            wrap.addView(label(shortTitle(tab), 11f, textMuted).apply {
+            wrap.addView(label(shortTitle(tab), 10f, textMuted).apply {
                 gravity = Gravity.CENTER
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
-                layoutParams = LinearLayout.LayoutParams(dp(68), ViewGroup.LayoutParams.WRAP_CONTENT)
-                    .apply { topMargin = dp(5) }
+                layoutParams = LinearLayout.LayoutParams(dp(52), ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { topMargin = dp(3) }
             })
         }
         return wrap
     }
 
-    private fun addTabTile(tileDp: Int = 58, showLabel: Boolean = true, onClick: () -> Unit): View {
+    private fun addTabTile(tileDp: Int = 44, showLabel: Boolean = true, onClick: () -> Unit): View {
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
-                dp(if (showLabel) 68 else tileDp + 4), ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(if (showLabel) 0 else 2) }
+                dp(if (showLabel) 52 else tileDp), ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(if (showLabel) 0 else 4) }
         }
-        wrap.addView(label("+", if (showLabel) 26f else 20f, mint).apply {
+        wrap.addView(label("+", if (showLabel) 22f else 16f, accent).apply {
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                cornerRadius = dpF(if (showLabel) 18f else 13f)
-                setColor(Color.parseColor("#12241F"))
-                setStroke(dp(2), Color.argb(140, 159, 232, 201))
+                cornerRadius = dpF(if (showLabel) 14f else 8f)
+                setColor(surface)
+                // Garis putus-putus abu-abu untuk tile tambah tab.
+                setStroke(dp(1), Color.parseColor("#737373"), dpF(4f), dpF(3f))
             }
             layoutParams = LinearLayout.LayoutParams(dp(tileDp), dp(tileDp))
             isClickable = true
@@ -460,10 +555,10 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { onClick() }
         })
         if (showLabel) {
-            wrap.addView(label("Tab baru", 11f, textMuted).apply {
+            wrap.addView(label("Tab baru", 10f, textMuted).apply {
                 gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(dp(68), ViewGroup.LayoutParams.WRAP_CONTENT)
-                    .apply { topMargin = dp(5) }
+                layoutParams = LinearLayout.LayoutParams(dp(52), ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { topMargin = dp(3) }
             })
         }
         return wrap
@@ -482,11 +577,12 @@ class MainActivity : AppCompatActivity() {
                     "Tutup tab" -> confirmCloseTab(card, tab)
                     "Hapus avatar ${card.name}" -> {
                         try { File(card.avatarPath).delete() } catch (_: Exception) {}
+                        try { avatarFile(card).delete() } catch (_: Exception) {}
                         card.avatarPath = ""
                         card.avatarSource = ""
                         card.avatarManual = false
                         avatarBitmaps.remove(card.id)
-                        saveState()
+                        saveState(durable = true)
                         refreshCurrentUi()
                     }
                     else -> {
@@ -532,7 +628,7 @@ class MainActivity : AppCompatActivity() {
             "Muse" to "https://muse.ai/",
             "PR.SOCIAL" to "https://pr.social/"
         )) {
-            quick.addView(label(name, 15f, mint, bold = true).apply {
+            quick.addView(label(name, 15f, accent, bold = true).apply {
                 setPadding(dp(2), dp(13), dp(2), dp(13))
                 isClickable = true
                 isFocusable = true
@@ -574,11 +670,20 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Layar awal card ----------
     private fun showHome() {
+        // Lepaskan fokus/IME dari WebView sebelum dashboard menggantikannya.
+        // Fokus lama yang menunjuk view terlepas membuat kolom chat tidak
+        // memunculkan kursor/keyboard saat browser dibuka lagi.
+        currentFocus?.clearFocus()
+        root.findFocus()?.clearFocus()
+        webViews.values.forEach { it.clearFocus() }
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+            ?.hideSoftInputFromWindow(root.windowToken, 0)
         approvalPanel = null
         currentCardId = null
         currentTabId = null
         browserFrame = null
         webContainer = null
+        tabStrip = null
         cookiePanel = null
         root.removeAllViews()
 
@@ -588,7 +693,7 @@ class MainActivity : AppCompatActivity() {
         }
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(22), dp(18), dp(26))
+            setPadding(dp(14), dp(16), dp(14), dp(20))
         }
         scroll.addView(column)
 
@@ -600,28 +705,17 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        titles.addView(label("Card Browser", 27f, textMain, bold = true))
-        titles.addView(label("${cards.count { it.used }} profil terpakai · sesi terpisah", 13f, textMuted).apply {
+        titles.addView(label("Card Browser", 23f, textMain, bold = true))
+        titles.addView(label("${cards.count { it.used }} profil terpakai · sesi terpisah", 12f, textMuted).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(4) }
+            ).apply { topMargin = dp(2) }
         })
         header.addView(titles)
-        // Tambah card cukup ikon kecil di atas; bawah layar tetap bersih.
-        header.addView(label("▦+", 17f, mint, bold = true).apply {
-            gravity = Gravity.CENTER
+        // Tambah card: logo grid + plus digambar vektor, putih di hitam.
+        header.addView(AddCardIconView(this).apply {
             contentDescription = "Tambah card baru, sesi baru"
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.parseColor("#17352E"), Color.parseColor("#101F1C"))
-            ).apply {
-                cornerRadius = dpF(14f)
-                setStroke(dp(1), Color.parseColor("#3F8A6D"))
-            }
-            elevation = dpF(6f)
-            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
-                marginEnd = dp(8)
-            }
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
             isClickable = true
             isFocusable = true
             setOnClickListener { addCard() }
@@ -636,19 +730,19 @@ class MainActivity : AppCompatActivity() {
             column.addView(label(
                 "WebView di HP ini belum mendukung profil terpisah. " +
                     "Browser tidak dibuka supaya sesi card tidak kecampur.",
-                14f, Color.parseColor("#FFD28A")
+                13f, warning
             ).apply {
-                background = clayCard(20)
-                elevation = dpF(6f)
-                setPadding(dp(16), dp(14), dp(16), dp(14))
+                background = clayCard(16)
+                elevation = dpF(2f)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(18) }
+                ).apply { topMargin = dp(12) }
             })
         }
 
         // Hanya card terpakai yang ditampilkan. Card kosong tetap disimpan,
-        // tidak dihapus, dan bisa dimunculkan lagi lewat tekan lama ikon ▦+.
+        // tidak dihapus, dan bisa dimunculkan lagi lewat tekan lama ikon tambah card.
         if (cards.none { it.used } && cards.isNotEmpty()) {
             cards.first().used = true
             saveState()
@@ -658,13 +752,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         column.addView(label(
-            "Tekan ▦+ untuk card sesi baru. Tekan lama card untuk menghapusnya. Tekan lama ikon Muse untuk ganti avatar akun atau tutup tab.",
-            11f, textMuted
+            "Tekan ikon tambah card untuk card sesi baru. Tekan lama card untuk menghapusnya. Tekan lama ikon Muse untuk ganti avatar akun atau tutup tab.",
+            10f, textMuted
         ).apply {
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(20) }
+            ).apply { topMargin = dp(14) }
         })
 
         root.addView(scroll)
@@ -702,12 +796,12 @@ class MainActivity : AppCompatActivity() {
     private fun cardView(card: CardState, index: Int): View {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = clayCard(26)
-            elevation = dpF(10f)
-            setPadding(dp(17), dp(16), dp(17), dp(17))
+            background = clayCard(20)
+            elevation = dpF(3f)
+            setPadding(dp(12), dp(11), dp(12), dp(12))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(16) }
+            ).apply { topMargin = dp(10) }
             isClickable = true
             isFocusable = true
             setOnClickListener { openBrowser(card, card.activeTab()) }
@@ -723,16 +817,16 @@ class MainActivity : AppCompatActivity() {
         }
         avatarBitmap(card)?.let { bmp ->
             header.addView(SiteIconView(this, "https://muse.ai", card.name, false, bmp).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
-                    marginEnd = dp(10)
+                layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+                    marginEnd = dp(8)
                 }
                 setOnClickListener { openBrowser(card, card.activeTab()) }
             })
         }
-        header.addView(label(card.name, 19f, textMain, bold = true))
+        header.addView(label(card.name, 16f, textMain, bold = true))
         // Pensil kecil tanpa lingkaran
-        header.addView(label("✎", 15f, gold).apply {
-            setPadding(dp(8), dp(2), dp(8), dp(2))
+        header.addView(label("✎", 13f, textMuted).apply {
+            setPadding(dp(6), dp(2), dp(6), dp(2))
             contentDescription = "Edit nama ${card.name}"
             isClickable = true
             isFocusable = true
@@ -742,17 +836,17 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
         if (index == 0) {
-            header.addView(label("AKTIF", 11f, mintDark, bold = true).apply {
+            header.addView(label("AKTIF", 10f, accentDark, bold = true).apply {
                 gravity = Gravity.CENTER
                 background = clayMint()
                 elevation = dpF(4f)
-                setPadding(dp(11), dp(6), dp(11), dp(6))
+                setPadding(dp(8), dp(4), dp(8), dp(4))
             })
         }
         box.addView(header)
         box.addView(label(
             "Sesi ${('A' + index)} · ${card.tabs.size} tab · beda login dari card lain",
-            12f, textMuted
+            11f, textMuted
         ).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -763,7 +857,7 @@ class MainActivity : AppCompatActivity() {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(15) }
+            ).apply { topMargin = dp(10) }
         }
         val strip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         for (tab in card.tabs) {
@@ -774,7 +868,6 @@ class MainActivity : AppCompatActivity() {
         strip.addView(addTabTile { promptNewTab(card) })
         stripScroll.addView(strip)
         box.addView(stripScroll)
-        box.addView(pixelAccent())
         return box
     }
 
@@ -908,108 +1001,65 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
         }
 
-        // Header dua baris dengan ruang lega:
-        // baris 1: nama card, ikon tab, home, reload.
-        // baris 2: back <, alamat, forward >, cookie kecil.
+        // Header super ramping satu baris (~34dp): tab kecil + tile
+        // tambah, spacer, back, forward, menu titik tiga. Tanpa kolom URL;
+        // buka alamat ada di menu titik tiga.
         val top = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-        }
-        val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-        }
-        val titleBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            setPadding(dp(6), dp(4), dp(6), dp(4))
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(8) }
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(34)
+            )
         }
-        titleBox.addView(label(card.name, 15f, textMain, bold = true).apply {
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        })
-        titleBox.addView(label("Sesi ini saja", 10f, textMuted))
-        row1.addView(titleBox)
-
         val stripScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            isFocusable = false
+            isFocusableInTouchMode = false
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
         }
-        tabStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        stripScroll.addView(tabStrip)
-        row1.addView(stripScroll)
-        refreshTabStrip()
-
-        row1.addView(iconButton("home", "Kembali ke daftar card", 38) {
-            syncCurrentTab()
-            showHome()
-        }.apply {
-            (layoutParams as LinearLayout.LayoutParams).marginStart = dp(6)
-        })
-        row1.addView(iconButton("reload", "Muat ulang", 38) {
-            webViews[currentTabId]?.reload()
-        }.apply {
-            (layoutParams as LinearLayout.LayoutParams).marginStart = dp(6)
-        })
-        top.addView(row1)
-
-        val row2 = LinearLayout(this).apply {
+        tabStrip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
+            isFocusable = false
+            isFocusableInTouchMode = false
         }
-        backButton = iconButton("back", "Kembali", 36) {
+        stripScroll.addView(tabStrip)
+        top.addView(stripScroll)
+        refreshTabStrip()
+
+        backButton = iconButton("back", "Kembali", 26) {
             webViews[currentTabId]?.let { if (it.canGoBack()) it.goBack() }
+        }.apply {
+            isFocusable = false
+            isFocusableInTouchMode = false
+            (layoutParams as LinearLayout.LayoutParams).marginStart = dp(2)
         }
-        row2.addView(backButton)
-        addressLabel = label("", 13f, textMuted).apply {
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), 0, dp(14), 0)
-            background = GradientDrawable().apply {
-                cornerRadius = dpF(999f)
-                setColor(Color.parseColor("#12241F"))
-                setStroke(dp(1), Color.argb(70, 159, 232, 201))
-            }
-            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply {
-                marginStart = dp(6)
-                marginEnd = dp(6)
-            }
-            isClickable = true
-            isFocusable = true
-            contentDescription = "Alamat halaman, ketuk untuk mengubah"
-            setOnClickListener { promptEditUrl() }
-        }
-        row2.addView(addressLabel)
-        forwardButton = iconButton("forward", "Maju", 36) {
+        top.addView(backButton)
+        forwardButton = iconButton("forward", "Maju", 26) {
             webViews[currentTabId]?.let { if (it.canGoForward()) it.goForward() }
+        }.apply {
+            isFocusable = false
+            isFocusableInTouchMode = false
         }
-        row2.addView(forwardButton)
-        // Cookie pindah ke header, kecil saja, tidak lagi melayang
-        // menghalangi halaman.
-        row2.addView(label("🍪", 15f).apply {
+        top.addView(forwardButton)
+        top.addView(label("⋮", 18f, textMain, bold = true).apply {
             gravity = Gravity.CENTER
-            contentDescription = "Lihat cookie tab ini"
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.parseColor("#23453C"), Color.parseColor("#13261F"))
-            ).apply {
-                cornerRadius = dpF(12f)
-                setStroke(dp(1), Color.argb(90, 159, 232, 201))
+            contentDescription = "Menu browser"
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(surfaceRaised)
+                setStroke(dp(1), border)
             }
-            elevation = dpF(6f)
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
-                marginStart = dp(6)
-            }
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
             isClickable = true
-            isFocusable = true
-            setOnClickListener { showCookiePanel() }
+            isFocusable = false
+            isFocusableInTouchMode = false
+            setOnClickListener { showBrowserMenu(card) }
         })
-        top.addView(row2)
         column.addView(top)
         updateNavButtons()
 
@@ -1025,7 +1075,7 @@ class MainActivity : AppCompatActivity() {
 
         // Halaman website penuh selebar layar, tanpa margin/bingkai bulat.
         val container = FrameLayout(this).apply {
-            setBackgroundColor(Color.WHITE)
+            setBackgroundColor(bg)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
             )
@@ -1038,22 +1088,25 @@ class MainActivity : AppCompatActivity() {
         updateNavButtons()
         root.addView(frame)
         addGlobalApprovalOverlays()
+        // Minta fokus sesudah frame benar-benar terpasang; overlay latar
+        // tidak boleh mencuri fokus dari WebView aktif.
+        frame.post { webViews[tab.id]?.requestFocus() }
         startApprovalPolling()
     }
 
     private fun updateNavButtons() {
         val wv = webViews[currentTabId]
-        val url = wv?.url?.takeIf { it.isNotBlank() && !it.startsWith("data:") }
-            ?: currentTab()?.url.orEmpty()
-        addressLabel?.text = url.ifBlank { "Tab baru" }
         // Ikon back/forward digambar ulang mengikuti bisa/tidaknya navigasi.
         val parentBack = backButton?.parent as? ViewGroup
         val parentForward = forwardButton?.parent as? ViewGroup
         if (parentBack != null && backButton != null) {
             val idx = parentBack.indexOfChild(backButton)
             val canBack = wv?.canGoBack() == true
-            val fresh = iconButton("back", "Kembali", 36, canBack) {
+            val fresh = iconButton("back", "Kembali", 26, canBack) {
                 webViews[currentTabId]?.let { if (it.canGoBack()) it.goBack() }
+            }.apply {
+                isFocusable = false
+                isFocusableInTouchMode = false
             }
             parentBack.removeView(backButton)
             parentBack.addView(fresh, idx)
@@ -1062,8 +1115,11 @@ class MainActivity : AppCompatActivity() {
         if (parentForward != null && forwardButton != null) {
             val idx = parentForward.indexOfChild(forwardButton)
             val canForward = wv?.canGoForward() == true
-            val fresh = iconButton("forward", "Maju", 36, canForward) {
+            val fresh = iconButton("forward", "Maju", 26, canForward) {
                 webViews[currentTabId]?.let { if (it.canGoForward()) it.goForward() }
+            }.apply {
+                isFocusable = false
+                isFocusableInTouchMode = false
             }
             parentForward.removeView(forwardButton)
             parentForward.addView(fresh, idx)
@@ -1098,18 +1154,220 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    /** Menu titik tiga header. Auto-approval sengaja tidak di sini;
+     *  perisai melayang tetap jalur terpisah. */
+    private fun showBrowserMenu(card: CardState) {
+        val tab = currentTab()
+        val dialog = Dialog(this)
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(18f)
+                setColor(surfaceRaised)
+                setStroke(dp(1), border)
+            }
+        }
+        fun row(icon: String, text: String, action: () -> Unit) {
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), 0, dp(12), 0)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(48)
+                )
+                isClickable = true
+                isFocusable = true
+                contentDescription = text
+                setOnClickListener {
+                    dialog.dismiss()
+                    action()
+                }
+            }
+            r.addView(label(icon, 16f, textMain).apply {
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(chip)
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+                    marginEnd = dp(12)
+                }
+            })
+            r.addView(label(text, 15f, textMain))
+            sheet.addView(r)
+        }
+        row("🍪", "Cookie") { showCookiePanel() }
+        row("⌂", "Home / daftar card") {
+            syncCurrentTab()
+            showHome()
+        }
+        row("↻", "Refresh") { webViews[currentTabId]?.reload() }
+        row("🔗", "Buka alamat…") { promptEditUrl() }
+        row("⛶", if (tab?.desktopMode == true) "Mode desktop ✓" else "Mode desktop") {
+            if (tab != null) toggleDesktopMode(card, tab)
+        }
+        dialog.setContentView(sheet)
+        dialog.setCanceledOnTouchOutside(true)
+        dialog.window?.apply {
+            setBackgroundDrawableResource(android.R.color.transparent)
+            setGravity(Gravity.TOP or Gravity.END)
+            addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            attributes = attributes.apply {
+                width = dp(250)
+                height = ViewGroup.LayoutParams.WRAP_CONTENT
+                x = dp(8)
+                y = dp(40)
+                dimAmount = 0.25f
+            }
+        }
+        dialog.show()
+    }
+
+    private fun toggleDesktopMode(card: CardState, tab: TabState) {
+        tab.desktopMode = !tab.desktopMode
+        saveState()
+        val wv = ensureWebView(card, tab)
+        applyDesktopMode(wv, tab)
+        Toast.makeText(
+            this,
+            if (tab.desktopMode) "Mode desktop nyala." else "Mode desktop mati.",
+            Toast.LENGTH_SHORT
+        ).show()
+        wv.reload()
+    }
+
+    private fun applyDesktopMode(wv: WebView, tab: TabState) {
+        wv.settings.apply {
+            if (tab.desktopMode) {
+                userAgentString =
+                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
+                    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                useWideViewPort = true
+                loadWithOverviewMode = true
+            } else {
+                // null mengembalikan user-agent bawaan WebView (mobile).
+                userAgentString = null
+                useWideViewPort = true
+                loadWithOverviewMode = true
+            }
+        }
+    }
+
+    /**
+     * Pilihan lampiran modern ala Grok: sheet gelap membulat di bawah,
+     * baris ikon + teks, tanpa judul dan tanpa tombol BATAL. Ketuk di
+     * luar / tombol back membatalkan dan mengirim daftar kosong sekali.
+     */
+    private fun showAttachmentSheet() {
+        var handled = false
+        val dialog = Dialog(this)
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(28f)
+                setColor(surfaceRaised)
+                setStroke(dp(1), border)
+            }
+        }
+        fun row(icon: String, text: String, action: () -> Unit) {
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), 0, dp(12), 0)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(56)
+                )
+                isClickable = true
+                isFocusable = true
+                contentDescription = text
+                setOnClickListener {
+                    if (handled) return@setOnClickListener
+                    handled = true
+                    dialog.dismiss()
+                    try {
+                        action()
+                    } catch (_: Exception) {
+                        deliverFileChooser(emptyList())
+                    }
+                }
+            }
+            r.addView(label(icon, 18f).apply {
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(chip)
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                    marginEnd = dp(14)
+                }
+            })
+            r.addView(label(text, 16f, Color.WHITE))
+            sheet.addView(r)
+        }
+        row("📷", "Kamera") {
+            val dir = File(cacheDir, "camera").apply { mkdirs() }
+            val file = File(dir, "IMG_${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(
+                this, "$packageName.fileprovider", file
+            )
+            pendingCameraUri = uri
+            cameraLauncher.launch(uri)
+        }
+        row("🖼", "Galeri") {
+            mediaPicker.launch(
+                PickVisualMediaRequest(
+                    ActivityResultContracts.PickVisualMedia.ImageAndVideo
+                )
+            )
+        }
+        row("📄", "File") {
+            documentPicker.launch(arrayOf("*/*"))
+        }
+        dialog.setContentView(sheet)
+        dialog.setCanceledOnTouchOutside(true)
+        dialog.setOnDismissListener {
+            if (!handled) {
+                handled = true
+                deliverFileChooser(emptyList())
+            }
+        }
+        dialog.window?.apply {
+            setBackgroundDrawableResource(android.R.color.transparent)
+            setGravity(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            attributes = attributes.apply {
+                width = resources.displayMetrics.widthPixels - dp(24)
+                height = ViewGroup.LayoutParams.WRAP_CONTENT
+                y = dp(12)
+                dimAmount = 0.35f
+            }
+        }
+        dialog.show()
+    }
+
     private fun refreshTabStrip() {
         val card = currentCard() ?: return
         val strip = tabStrip ?: return
         strip.removeAllViews()
         for (tab in card.tabs) {
             strip.addView(tabTile(
-                card, tab, tab.id == currentTabId, showLabel = false, tileDp = 38
+                card, tab, tab.id == currentTabId, showLabel = false, tileDp = 24
             ) {
                 if (tab.id != currentTabId) openBrowser(card, tab)
             })
         }
-        strip.addView(addTabTile(tileDp = 38, showLabel = false) { promptNewTab(card) })
+        strip.addView(addTabTile(tileDp = 24, showLabel = false) { promptNewTab(card) })
+        // Header tidak boleh menyimpan fokus keyboard dari WebView.
+        fun clearFocusable(view: View) {
+            view.isFocusable = false
+            view.isFocusableInTouchMode = false
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) clearFocusable(view.getChildAt(i))
+            }
+        }
+        clearFocusable(strip)
     }
 
     private fun syncCurrentTab() {
@@ -1137,12 +1395,12 @@ class MainActivity : AppCompatActivity() {
     private fun startPageHtml(): String = """
         <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
         <style>
-        body{font-family:sans-serif;background:#0d1715;color:#eefaf4;margin:0;padding:28px 20px}
-        h1{font-size:25px;margin:0 0 6px} p{color:#a9cbbd;margin:0 0 24px}
-        a{display:block;background:#17352e;color:#eefaf4;text-decoration:none;
+        body{font-family:sans-serif;background:#000;color:#fff;margin:0;padding:28px 20px}
+        h1{font-size:25px;margin:0 0 6px} p{color:#a3a3a3;margin:0 0 24px}
+        a{display:block;background:#141414;color:#fff;border:1px solid #262626;text-decoration:none;
           padding:18px;border-radius:20px;margin:12px 0;font-weight:700;
           box-shadow:0 8px 18px rgba(0,0,0,.35)}
-        span{color:#9fe8c9}
+        span{color:#fff}
         </style></head><body>
         <h1>Tab baru</h1><p>Pilih situs, atau tekan tombol + untuk alamat lain.</p>
         <a href="https://www.instagram.com/"><span>●</span>&nbsp; Instagram</a>
@@ -1150,6 +1408,25 @@ class MainActivity : AppCompatActivity() {
         <a href="https://pr.social/"><span>●</span>&nbsp; PR.SOCIAL</a>
         </body></html>
     """.trimIndent()
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun prepareWebViewFocus(wv: WebView) {
+        wv.visibility = View.VISIBLE
+        wv.alpha = 1f
+        wv.isClickable = true
+        wv.isFocusable = true
+        wv.isFocusableInTouchMode = true
+        wv.descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
+        // Sentuhan pertama sesudah kembali dari dashboard harus
+        // mengembalikan fokus Android ke WebView, tanpa menelan sentuhan
+        // yang membuka keyboard di kolom chat halaman.
+        wv.setOnTouchListener { view, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN && !view.hasFocus()) {
+                view.requestFocus()
+            }
+            false
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureWebView(card: CardState, tab: TabState): WebView {
@@ -1161,6 +1438,7 @@ class MainActivity : AppCompatActivity() {
         val cookieManager = WebViewCompat.getProfile(wv).cookieManager
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(wv, true)
+        prepareWebViewFocus(wv)
 
         wv.settings.apply {
             javaScriptEnabled = true
@@ -1176,6 +1454,7 @@ class MainActivity : AppCompatActivity() {
             useWideViewPort = true
             cacheMode = WebSettings.LOAD_DEFAULT
         }
+        applyDesktopMode(wv, tab)
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
                 view: WebView?, request: WebResourceRequest?
@@ -1227,29 +1506,9 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 fileCallback?.onReceiveValue(null)
                 fileCallback = filePathCallback
-                // Tombol + di kolom ketikan: beri pilihan dulu, foto/video
-                // lewat pemilih galeri Android atau file lewat dokumen.
-                // Dulu langsung membuka file manager.
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Lampirkan")
-                    .setItems(arrayOf("Foto atau video", "File")) { _, which ->
-                        try {
-                            if (which == 0) {
-                                mediaPicker.launch(
-                                    PickVisualMediaRequest(
-                                        ActivityResultContracts.PickVisualMedia.ImageAndVideo
-                                    )
-                                )
-                            } else {
-                                documentPicker.launch(arrayOf("*/*"))
-                            }
-                        } catch (_: Exception) {
-                            deliverFileChooser(emptyList())
-                        }
-                    }
-                    .setNegativeButton("Batal") { _, _ -> deliverFileChooser(emptyList()) }
-                    .setOnCancelListener { deliverFileChooser(emptyList()) }
-                    .show()
+                // Tombol + di kolom ketikan: sheet lampiran modern
+                // (Kamera/Galeri/File), bukan dialog daftar lama.
+                showAttachmentSheet()
                 return true
             }
 
@@ -1310,9 +1569,9 @@ class MainActivity : AppCompatActivity() {
         val container = webContainer ?: return
         container.removeAllViews()
         val wv = ensureWebView(card, tab)
-        wv.alpha = 1f
-        wv.isClickable = true
-        wv.isFocusable = true
+        // WebView ini mungkin baru diparkir di holder latar dengan
+        // alpha 0 / tidak bisa disentuh / tidak fokus. Pulihkan semua.
+        prepareWebViewFocus(wv)
         (wv.parent as? ViewGroup)?.removeView(wv)
         container.addView(
             wv,
@@ -1321,6 +1580,7 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
+        wv.post { wv.requestFocus() }
     }
 
     private fun startDownload(
@@ -1422,7 +1682,7 @@ class MainActivity : AppCompatActivity() {
 
         sheet.addView(label(
             "Cookie header adalah kunci login. Jangan dibagikan ke siapa pun.",
-            12f, Color.parseColor("#FFD28A")
+            12f, warning
         ).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1450,7 +1710,7 @@ class MainActivity : AppCompatActivity() {
                     orientation = LinearLayout.VERTICAL
                     background = GradientDrawable(
                         GradientDrawable.Orientation.TL_BR,
-                        intArrayOf(Color.parseColor("#1D3A34"), Color.parseColor("#142A24"))
+                        intArrayOf(surfaceRaised, surface)
                     ).apply {
                         cornerRadius = dpF(16f)
                         setStroke(dp(1), Color.argb(34, 255, 255, 255))
@@ -1473,7 +1733,7 @@ class MainActivity : AppCompatActivity() {
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
                     )
                 })
-                val chevron = label("⌄", 17f, mint)
+                val chevron = label("⌄", 17f, textMain)
                 nameRow.addView(chevron)
                 row.addView(nameRow)
                 val valueView = label(value, 12f, textMuted).apply {
@@ -1561,6 +1821,8 @@ class MainActivity : AppCompatActivity() {
         val holder = FrameLayout(this).apply {
             isClickable = false
             isFocusable = false
+            isFocusableInTouchMode = false
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -1573,9 +1835,11 @@ class MainActivity : AppCompatActivity() {
                 val wv = webViews[tab.id] ?: continue
                 if (!isMuseUrl(wv.url ?: tab.url)) continue
                 (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.clearFocus()
                 wv.alpha = 0f
                 wv.isClickable = false
                 wv.isFocusable = false
+                wv.isFocusableInTouchMode = false
                 holder.addView(
                     wv,
                     FrameLayout.LayoutParams(
@@ -1594,6 +1858,8 @@ class MainActivity : AppCompatActivity() {
     private fun addFloatingShieldButton(frame: FrameLayout) {
         val container = FrameLayout(this).apply {
             contentDescription = "Kartu izin Muse dan pengaturan auto-approval"
+            isFocusable = false
+            isFocusableInTouchMode = false
             visibility = View.VISIBLE
             alpha = 0.55f
             layoutParams = FrameLayout.LayoutParams(dp(32), dp(36)).apply {
@@ -1815,7 +2081,7 @@ class MainActivity : AppCompatActivity() {
                             val hadAvatar = card.avatarPath.isNotBlank()
                             if (!card.avatarManual && saveAvatarBitmap(card, bmp)) {
                                 card.avatarSource = src
-                                saveState()
+                                saveState(durable = true)
                                 // Jangan ganggu ketikan: segarkan tampilan
                                 // hanya saat avatar pertama kali muncul.
                                 if (!hadAvatar) refreshCurrentUi()
@@ -2000,7 +2266,7 @@ class MainActivity : AppCompatActivity() {
             )
         }
         headTitles.addView(label(
-            if (card == null) "Izin Muse" else "Muse meminta izin",
+            if (card == null) "Izin Muse" else "Muse meaccenta izin",
             19f, textMain, bold = true
         ))
         headTitles.addView(
@@ -2021,7 +2287,7 @@ class MainActivity : AppCompatActivity() {
 
         if (card != null) {
             if (card.cardName.isNotBlank()) {
-                sheet.addView(label("Akun/card: ${card.cardName}", 13f, mint, bold = true).apply {
+                sheet.addView(label("Akun/card: ${card.cardName}", 13f, accent, bold = true).apply {
                     setPadding(0, dp(12), 0, 0)
                 })
             }
@@ -2033,7 +2299,7 @@ class MainActivity : AppCompatActivity() {
                 sheet.addView(
                     label(
                         "Ini kartu belanja/pembayaran. Periksa baik-baik sebelum menyetujui.",
-                        13f, gold, bold = true
+                        13f, warning, bold = true
                     ).apply { setPadding(0, dp(12), 0, 0) }
                 )
             }
@@ -2090,7 +2356,7 @@ class MainActivity : AppCompatActivity() {
                     ", di semua akun/card Muse."
                 else -> "Mati. Nyalakan di bawah; berlaku di semua akun/card Muse, walau kamu sedang membuka akun lain."
             },
-            12f, if (active && !anyType) gold else textMuted))
+            12f, if (active && !anyType) warning else textMuted))
         fun durationRow(labelText: String, untilValue: Long) {
             sheet.addView(pillButton(labelText) {
                 val editor = prefs.edit().putLong("auto_until", untilValue)
@@ -2269,5 +2535,48 @@ class MainActivity : AppCompatActivity() {
         }
         webViews.clear()
         super.onDestroy()
+    }
+}
+
+/** Logo tambah card: grid empat kotak + lencana plus, digambar vektor. */
+private class AddCardIconView(context: Context) : View(context) {
+    private val density = resources.displayMetrics.density
+    private fun dp(v: Float) = v * density
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val rect = RectF(dp(1f), dp(1f), w - dp(1f), h - dp(1f))
+        fill.color = Color.parseColor("#141414")
+        canvas.drawRoundRect(rect, dp(11f), dp(11f), fill)
+        stroke.color = Color.parseColor("#404040")
+        stroke.strokeWidth = dp(1f)
+        canvas.drawRoundRect(rect, dp(11f), dp(11f), stroke)
+        val cell = w * 0.20f
+        val gap = w * 0.07f
+        val left = w * 0.20f
+        val top = h * 0.20f
+        fill.color = Color.WHITE
+        for (row in 0..1) for (col in 0..1) {
+            if (row == 1 && col == 1) fill.color = Color.parseColor("#737373")
+            val x = left + col * (cell + gap)
+            val y = top + row * (cell + gap)
+            canvas.drawRoundRect(RectF(x, y, x + cell, y + cell), dp(3f), dp(3f), fill)
+        }
+        val cx = w * 0.72f
+        val cy = h * 0.72f
+        val r = w * 0.20f
+        fill.color = Color.WHITE
+        canvas.drawCircle(cx, cy, r, fill)
+        stroke.color = Color.BLACK
+        stroke.strokeWidth = dp(2.2f)
+        canvas.drawLine(cx - r * 0.45f, cy, cx + r * 0.45f, cy, stroke)
+        canvas.drawLine(cx, cy - r * 0.45f, cx, cy + r * 0.45f, stroke)
     }
 }

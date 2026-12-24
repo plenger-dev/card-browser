@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.CardBrowser" parent="Theme.AppCompat.NoActionBar">
-        <item name="android:windowBackground">#0D1715</item>
-        <item name="android:statusBarColor">#0D1715</item>
-        <item name="android:navigationBarColor">#09100E</item>
-        <item name="android:colorAccent">#9FE8C9</item>
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:statusBarColor">#000000</item>
+        <item name="android:navigationBarColor">#000000</item>
+        <item name="android:colorAccent">#FFFFFF</item>
     </style>
 </resources>
