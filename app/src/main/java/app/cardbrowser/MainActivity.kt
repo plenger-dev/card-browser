@@ -200,6 +200,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        migrateAutoPresetV3()
         loadState()
         root = FrameLayout(this).apply { setBackgroundColor(bg) }
         setContentView(root)
@@ -2155,6 +2156,26 @@ class MainActivity : AppCompatActivity() {
     // ---------- Auto-approval pilihan pemilik + catatan log ----------
     private fun autoPrefs() = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
 
+    /**
+     * Preset pemilik v3 (sekali jalan): auto-approval SELALU IZINKAN
+     * tanpa batas waktu, menggantikan preset v2 (terus + setujui
+     * sekali). Kunci v2 ditandai selesai supaya tidak bisa menimpa.
+     * Kartu pembayaran tetap manual. Sesudah migrasi ini, pilihan
+     * pemilik di panel dihormati apa adanya.
+     */
+    private fun migrateAutoPresetV3() {
+        val prefs = autoPrefs()
+        if (prefs.getBoolean("auto_preset_v3", false)) return
+        prefs.edit()
+            .putLong("auto_until", Long.MAX_VALUE)
+            .putBoolean("auto_always", true)
+            .putBoolean("auto_once", false)
+            .putBoolean("auto_checkout", false)
+            .putBoolean("auto_preset_v2", true)
+            .putBoolean("auto_preset_v3", true)
+            .commit()
+    }
+
     private fun autoLog(kind: String, title: String) {
         val prefs = autoPrefs()
         val arr = try { JSONArray(prefs.getString("auto_log", "[]")) } catch (_: Exception) { JSONArray() }
@@ -2200,10 +2221,14 @@ class MainActivity : AppCompatActivity() {
         sheet.addView(pillButton((if (on) "☑ " else "☐ ") + labelText) {
             val editor = prefs.edit().putBoolean(key, !on)
             // Menyalakan jenis auto-approval sekaligus menyalakan waktunya
-            // (2 jam) bila belum aktif, supaya tidak ada keadaan
+            // bila belum aktif, supaya tidak ada keadaan
             // "sudah dicentang tapi tidak otomatis" karena waktu mati.
             if (!on && System.currentTimeMillis() > prefs.getLong("auto_until", 0L)) {
-                editor.putLong("auto_until", System.currentTimeMillis() + 2 * 60 * 60 * 1000L)
+                // "Selalu izinkan" dinyalakan = tanpa batas waktu;
+                // jenis lain cukup 2 jam.
+                editor.putLong("auto_until",
+                    if (key == "auto_always") Long.MAX_VALUE
+                    else System.currentTimeMillis() + 2 * 60 * 60 * 1000L)
             }
             editor.apply()
             closeApprovalPanel()
@@ -2350,7 +2375,9 @@ class MainActivity : AppCompatActivity() {
             when {
                 active && !anyType ->
                     "Waktunya aktif, tapi belum ada jenis yang dicentang, jadi izin BELUM otomatis. Centang \"setujui sekali\" di bawah."
-                active && until == Long.MAX_VALUE -> "Aktif terus sampai kamu matikan, di semua akun/card Muse."
+                active && until == Long.MAX_VALUE && prefs.getBoolean("auto_always", false) ->
+                    "Aktif terus tanpa batas waktu · selalu izinkan, di semua akun/card Muse."
+                active && until == Long.MAX_VALUE -> "Aktif terus sampai dimatikan, di semua akun/card Muse."
                 active -> "Aktif sampai " + java.text.DateFormat.getTimeInstance(
                     java.text.DateFormat.SHORT).format(java.util.Date(until)) +
                     ", di semua akun/card Muse."
@@ -2375,12 +2402,61 @@ class MainActivity : AppCompatActivity() {
                 ).apply { topMargin = dp(8) }
             })
         }
+        // Pilihan durasi selalu tampil, juga saat aktif, supaya pemilik
+        // bisa pindah 30 menit / 2 jam / Terus tanpa mematikan dulu.
+        val nowMs = System.currentTimeMillis()
+        val selectedDuration = when {
+            !active -> ""
+            until == Long.MAX_VALUE -> "terus"
+            until - nowMs <= 35 * 60 * 1000L -> "30"
+            else -> "2jam"
+        }
+        val chipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        fun durationChip(labelText: String, key: String, untilValue: Long) {
+            val selected = key == selectedDuration
+            chipRow.addView(label(
+                (if (selected) "● " else "") + labelText, 13f,
+                if (selected) accentDark else textMain, bold = true
+            ).apply {
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    cornerRadius = dpF(999f)
+                    setColor(if (selected) Color.WHITE else Color.parseColor("#262626"))
+                    setStroke(dp(1), Color.parseColor("#3A3A3A"))
+                }
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                isClickable = true
+                isFocusable = true
+                contentDescription = "Durasi auto-approval: $labelText" +
+                    if (selected) " (terpilih)" else ""
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                ).apply { marginEnd = dp(8) }
+                setOnClickListener {
+                    val editor = prefs.edit().putLong("auto_until", untilValue)
+                    if (!anyType) editor.putBoolean("auto_once", true)
+                    editor.apply()
+                    closeApprovalPanel()
+                    showApprovalPanel()
+                    pollApprovalCards()
+                }
+            })
+        }
+        durationChip("30 menit", "30", nowMs + 30 * 60 * 1000L)
+        durationChip("2 jam", "2jam", nowMs + 2 * 60 * 60 * 1000L)
+        durationChip("Terus", "terus", Long.MAX_VALUE)
+        // Chip terakhir tidak perlu margin kanan.
+        (chipRow.getChildAt(chipRow.childCount - 1).layoutParams
+            as LinearLayout.LayoutParams).marginEnd = 0
+        sheet.addView(chipRow)
         if (active) {
             durationRow("Matikan auto-approval", 0L)
-        } else {
-            durationRow("Nyalakan 30 menit + setujui sekali", System.currentTimeMillis() + 30 * 60 * 1000L)
-            durationRow("Nyalakan 2 jam + setujui sekali", System.currentTimeMillis() + 2 * 60 * 60 * 1000L)
-            durationRow("Nyalakan terus + setujui sekali", Long.MAX_VALUE)
         }
         autoToggleRow(sheet, "Otomatis: setujui sekali", "auto_once")
         autoToggleRow(sheet, "Otomatis: selalu izinkan", "auto_always")
