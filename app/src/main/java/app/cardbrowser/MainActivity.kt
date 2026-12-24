@@ -81,7 +81,10 @@ data class ApprovalCard(
     val checkout: Boolean,
     val hasAllowOnce: Boolean,
     val hasScopedAlways: Boolean,
-    val hasDeny: Boolean
+    val hasDeny: Boolean,
+    val cardId: String = "",
+    val cardName: String = "",
+    val tabId: String = ""
 )
 
 class MainActivity : AppCompatActivity() {
@@ -109,6 +112,8 @@ class MainActivity : AppCompatActivity() {
     private var shieldBadge: TextView? = null
     private var approvalPanel: View? = null
     private var pendingApprovals: List<ApprovalCard> = emptyList()
+    private val approvalsByTab = mutableMapOf<String, List<ApprovalCard>>()
+    private var hiddenWebHolder: FrameLayout? = null
     private var lastApprovalClickAt = 0L
     private var lastAutoApprovalKey = ""
     private var lastAutoApprovalAt = 0L
@@ -133,6 +138,11 @@ class MainActivity : AppCompatActivity() {
         root = FrameLayout(this).apply { setBackgroundColor(bg) }
         setContentView(root)
         showHome()
+        // Pantau kartu izin di semua akun/card Muse, bukan hanya tab yang
+        // sedang dibuka, supaya perisai dan auto-approval tetap bekerja
+        // saat pemilik sedang membuka akun lain.
+        ensureBackgroundMuseTabs()
+        startApprovalPolling()
     }
 
     // ---------- Penyimpanan card/tab ----------
@@ -416,8 +426,6 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Layar awal card ----------
     private fun showHome() {
-        approvalHandler.removeCallbacks(approvalPoll)
-        pendingApprovals = emptyList()
         approvalPanel = null
         currentCardId = null
         currentTabId = null
@@ -518,6 +526,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         root.addView(scroll)
+        addGlobalApprovalOverlays()
     }
 
     private fun addCard() {
@@ -691,7 +700,6 @@ class MainActivity : AppCompatActivity() {
         saveState()
         cookiePanel = null
         approvalPanel = null
-        pendingApprovals = emptyList()
         root.removeAllViews()
 
         val frame = FrameLayout(this).apply { setBackgroundColor(bg) }
@@ -764,10 +772,9 @@ class MainActivity : AppCompatActivity() {
 
         attachWebView(card, tab)
         addFloatingCookieButton(frame)
-        addFloatingShieldButton(frame)
-        approvalHandler.removeCallbacks(approvalPoll)
-        approvalHandler.postDelayed(approvalPoll, 800)
         root.addView(frame)
+        addGlobalApprovalOverlays()
+        startApprovalPolling()
     }
 
     private fun refreshTabStrip() {
@@ -969,6 +976,9 @@ class MainActivity : AppCompatActivity() {
         val container = webContainer ?: return
         container.removeAllViews()
         val wv = ensureWebView(card, tab)
+        wv.alpha = 1f
+        wv.isClickable = true
+        wv.isFocusable = true
         (wv.parent as? ViewGroup)?.removeView(wv)
         container.addView(
             wv,
@@ -1228,16 +1238,81 @@ class MainActivity : AppCompatActivity() {
         frame.addView(overlay)
     }
 
-    // ---------- Perisai biru Muse: jalan pintas kartu izin, manual ----------
-    // Perisai hanya muncul saat halaman muse.ai menampilkan kartu izin.
+    // ---------- Perisai biru Muse: jalan pintas kartu izin ----------
+    // Perisai selalu tampil (redup bila tidak ada kartu) di layar awal dan
+    // di semua card, supaya pengaturan auto-approval bisa dibuka kapan pun
+    // dan kartu izin dari akun lain tetap kelihatan. Semua tab muse.ai di
+    // semua card dipindai, bukan hanya tab yang sedang dibuka.
     // Menekan pilihan di panel menekan tombol asli di kartu itu.
     // Auto-approval hanya bila pemilik menyalakannya di panel.
+
+    private fun startApprovalPolling() {
+        approvalHandler.removeCallbacks(approvalPoll)
+        approvalHandler.postDelayed(approvalPoll, 800)
+    }
+
+    private fun isMuseUrl(url: String): Boolean {
+        val host = hostOf(url)
+        return host == "muse.ai" || host.endsWith(".muse.ai")
+    }
+
+    // Buat WebView untuk tab muse.ai di card lain yang belum pernah dibuka
+    // pada sesi aplikasi ini, supaya halamannya termuat dan kartu izinnya
+    // bisa terdeteksi walau pemilik sedang membuka akun lain.
+    private fun ensureBackgroundMuseTabs() {
+        if (!multiProfileSupported) return
+        for (card in cards) {
+            if (!card.used) continue
+            for (tab in card.tabs) {
+                if (tab.id == currentTabId) continue
+                if (isMuseUrl(tab.url)) ensureWebView(card, tab)
+            }
+        }
+    }
+
+    // Parkir WebView muse.ai yang tidak sedang dibuka di lapisan penuh
+    // layar di belakang konten utama (transparan, tidak bisa disentuh),
+    // supaya JavaScript halamannya tetap hidup dan bisa dipindai/diklik.
+    private fun addGlobalApprovalOverlays() {
+        ensureBackgroundMuseTabs()
+        val holder = FrameLayout(this).apply {
+            isClickable = false
+            isFocusable = false
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        hiddenWebHolder = holder
+        for (card in cards) {
+            for (tab in card.tabs) {
+                if (tab.id == currentTabId) continue
+                val wv = webViews[tab.id] ?: continue
+                if (!isMuseUrl(wv.url ?: tab.url)) continue
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.alpha = 0f
+                wv.isClickable = false
+                wv.isFocusable = false
+                holder.addView(
+                    wv,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+        }
+        root.addView(holder, 0)
+        addFloatingShieldButton(root)
+        updateShieldVisibility()
+    }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun addFloatingShieldButton(frame: FrameLayout) {
         val container = FrameLayout(this).apply {
-            contentDescription = "Kartu izin Muse menunggu"
-            visibility = View.GONE
+            contentDescription = "Kartu izin Muse dan pengaturan auto-approval"
+            visibility = View.VISIBLE
+            alpha = 0.55f
             layoutParams = FrameLayout.LayoutParams(dp(40), dp(44)).apply {
                 gravity = Gravity.BOTTOM or Gravity.END
                 marginEnd = dp(16)
@@ -1285,6 +1360,7 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(shield)
         val badge = label("1", 9f, Color.WHITE, bold = true).apply {
+            visibility = View.GONE
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
@@ -1339,7 +1415,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun approvalScanScript(): String = """
         (function(){
-          function txt(e){return (e.innerText||e.textContent||'').replace(/\s+/g,' ').trim();}
+          function txt(e){return (e.innerText||e.textContent||e.getAttribute('aria-label')||e.title||'').replace(/\s+/g,' ').trim();}
           function visible(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0;}
           function buttons(card){return Array.prototype.slice.call(
             card.querySelectorAll('button,[role="button"]')).filter(visible);}
@@ -1383,44 +1459,59 @@ class MainActivity : AppCompatActivity() {
     """.trimIndent()
 
     private fun pollApprovalCards() {
-        val tabId = currentTabId ?: return
-        val wv = webViews[tabId] ?: return
-        val url = wv.url ?: ""
-        val host = try { URI(url).host?.lowercase() ?: "" } catch (_: Exception) { "" }
-        if (host != "muse.ai" && !host.endsWith(".muse.ai")) {
+        ensureBackgroundMuseTabs()
+        // Pindai semua tab muse.ai di semua card/akun, bukan hanya tab
+        // yang sedang dibuka. Inilah yang membuat ikon approval dan
+        // auto-approval tetap bekerja saat membuka akun lain.
+        val targets = mutableListOf<Triple<CardState, TabState, WebView>>()
+        for (card in cards) {
+            for (tab in card.tabs) {
+                val wv = webViews[tab.id] ?: continue
+                if (isMuseUrl(wv.url ?: tab.url)) targets += Triple(card, tab, wv)
+            }
+        }
+        val targetIds = targets.map { it.second.id }.toSet()
+        approvalsByTab.keys.retainAll(targetIds)
+        if (targets.isEmpty()) {
             if (pendingApprovals.isNotEmpty()) {
                 pendingApprovals = emptyList()
                 updateShieldVisibility()
             }
             return
         }
-        wv.evaluateJavascript(approvalScanScript()) { result ->
-            if (currentTabId != tabId) return@evaluateJavascript
-            try {
-                if (result.isNullOrBlank() || result == "null") return@evaluateJavascript
-                val inner = JSONObject("{\"v\":$result}").optString("v")
-                val arr = JSONArray(inner)
-                val found = mutableListOf<ApprovalCard>()
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    found += ApprovalCard(
-                        index = o.optInt("index", i),
-                        title = o.optString("title"),
-                        checkout = o.optBoolean("checkout"),
-                        hasAllowOnce = o.optBoolean("once"),
-                        hasScopedAlways = o.optBoolean("always"),
-                        hasDeny = o.optBoolean("deny")
-                    )
+        for ((card, tab, wv) in targets) {
+            wv.evaluateJavascript(approvalScanScript()) { result ->
+                try {
+                    if (result.isNullOrBlank() || result == "null") return@evaluateJavascript
+                    val inner = JSONObject("{\"v\":$result}").optString("v")
+                    val arr = JSONArray(inner)
+                    val found = mutableListOf<ApprovalCard>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        found += ApprovalCard(
+                            index = o.optInt("index", i),
+                            title = o.optString("title"),
+                            checkout = o.optBoolean("checkout"),
+                            hasAllowOnce = o.optBoolean("once"),
+                            hasScopedAlways = o.optBoolean("always"),
+                            hasDeny = o.optBoolean("deny"),
+                            cardId = card.id,
+                            cardName = card.name,
+                            tabId = tab.id
+                        )
+                    }
+                    approvalsByTab[tab.id] = found
+                    // Kartu dari tab yang sedang dibuka didahulukan.
+                    pendingApprovals = approvalsByTab.values.flatten()
+                        .sortedBy { if (it.tabId == currentTabId) 0 else 1 }
+                    updateShieldVisibility()
+                    maybeAutoApprove()
+                } catch (_: Exception) {
+                    // Halaman sedang berpindah; pemindaian berikutnya mencoba lagi.
                 }
-                pendingApprovals = found
-                updateShieldVisibility()
-                maybeAutoApprove(found.firstOrNull())
-            } catch (_: Exception) {
-                // Halaman sedang berpindah; pemindaian berikutnya mencoba lagi.
             }
         }
     }
-
 
     // ---------- Auto-approval pilihan pemilik + catatan log ----------
     private fun autoPrefs() = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
@@ -1437,31 +1528,45 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().putString("auto_log", arr.toString()).apply()
     }
 
-    private fun maybeAutoApprove(card: ApprovalCard?) {
-        if (card == null) return
+    private fun maybeAutoApprove() {
         val prefs = autoPrefs()
         val until = prefs.getLong("auto_until", 0L)
         if (System.currentTimeMillis() > until) return
-        if (card.checkout && !prefs.getBoolean("auto_checkout", false)) return
-        val kind = when {
-            !card.checkout && prefs.getBoolean("auto_always", false) && card.hasScopedAlways -> "always"
-            prefs.getBoolean("auto_once", false) && card.hasAllowOnce -> "once"
-            else -> return
+        for (card in pendingApprovals) {
+            if (card.checkout && !prefs.getBoolean("auto_checkout", false)) continue
+            val kind = when {
+                !card.checkout && prefs.getBoolean("auto_always", false) && card.hasScopedAlways -> "always"
+                prefs.getBoolean("auto_once", false) && card.hasAllowOnce -> "once"
+                else -> continue
+            }
+            val key = card.tabId + "|" + kind + "|" + card.title
+            val now = System.currentTimeMillis()
+            if (key == lastAutoApprovalKey && now - lastAutoApprovalAt < 15000) continue
+            // Catat hanya bila klik benar-benar terkirim, supaya kegagalan
+            // sesaat tidak mengunci percobaan berikutnya selama 15 detik.
+            val dispatched = pressApprovalButton(card, kind) {
+                autoLog(kind, (card.cardName + " · " + card.title))
+            }
+            if (dispatched) {
+                lastAutoApprovalKey = key
+                lastAutoApprovalAt = now
+                return
+            }
         }
-        val key = kind + "|" + card.title
-        val now = System.currentTimeMillis()
-        if (key == lastAutoApprovalKey && now - lastAutoApprovalAt < 15000) return
-        lastAutoApprovalKey = key
-        lastAutoApprovalAt = now
-        autoLog(kind, card.title)
-        pressApprovalButton(card.index, kind)
     }
 
     private fun autoToggleRow(sheet: LinearLayout, labelText: String, key: String) {
         val prefs = autoPrefs()
         val on = prefs.getBoolean(key, false)
         sheet.addView(pillButton((if (on) "☑ " else "☐ ") + labelText) {
-            prefs.edit().putBoolean(key, !on).apply()
+            val editor = prefs.edit().putBoolean(key, !on)
+            // Menyalakan jenis auto-approval sekaligus menyalakan waktunya
+            // (2 jam) bila belum aktif, supaya tidak ada keadaan
+            // "sudah dicentang tapi tidak otomatis" karena waktu mati.
+            if (!on && System.currentTimeMillis() > prefs.getLong("auto_until", 0L)) {
+                editor.putLong("auto_until", System.currentTimeMillis() + 2 * 60 * 60 * 1000L)
+            }
+            editor.apply()
             closeApprovalPanel()
             showApprovalPanel()
         }.apply {
@@ -1475,18 +1580,16 @@ class MainActivity : AppCompatActivity() {
     private fun updateShieldVisibility() {
         val count = pendingApprovals.size
         shieldBadge?.text = count.toString()
-        shieldButton?.visibility = if (count > 0) View.VISIBLE else View.GONE
-        if (count == 0) closeApprovalPanel()
+        shieldBadge?.visibility = if (count > 0) View.VISIBLE else View.GONE
+        shieldButton?.visibility = View.VISIBLE
+        shieldButton?.alpha = if (count > 0) 1f else 0.55f
     }
 
     private fun showApprovalPanel() {
-        val frame = browserFrame ?: return
-        if (pendingApprovals.isEmpty()) {
-            Toast.makeText(this, "Belum ada kartu izin yang menunggu.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        approvalPanel?.let { frame.removeView(it) }
-        val card = pendingApprovals.first()
+        // Panel bisa dibuka kapan pun lewat perisai, termasuk saat belum
+        // ada kartu izin, supaya auto-approval bisa dinyalakan duluan.
+        closeApprovalPanel()
+        val card = pendingApprovals.firstOrNull()
 
         val overlay = FrameLayout(this).apply {
             setBackgroundColor(Color.argb(150, 0, 0, 0))
@@ -1501,6 +1604,9 @@ class MainActivity : AppCompatActivity() {
             background = clayCard(28)
             elevation = dpF(14f)
             setPadding(dp(18), dp(16), dp(18), dp(18))
+            isClickable = true
+        }
+        val sheetScroll = ScrollView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1508,7 +1614,7 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.BOTTOM
                 setMargins(dp(14), dp(14), dp(14), dp(14))
             }
-            isClickable = true
+            addView(sheet)
         }
         val head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1520,12 +1626,19 @@ class MainActivity : AppCompatActivity() {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
             )
         }
-        headTitles.addView(label("Muse meminta izin", 19f, textMain, bold = true))
+        headTitles.addView(label(
+            if (card == null) "Izin Muse" else "Muse meminta izin",
+            19f, textMain, bold = true
+        ))
         headTitles.addView(
             label(
-                if (pendingApprovals.size > 1)
-                    "${pendingApprovals.size} kartu menunggu · ditangani satu per satu"
-                else "1 kartu menunggu",
+                when {
+                    pendingApprovals.isEmpty() ->
+                        "Belum ada kartu izin yang menunggu di akun mana pun."
+                    pendingApprovals.size > 1 ->
+                        "${pendingApprovals.size} kartu menunggu · ditangani satu per satu"
+                    else -> "1 kartu menunggu"
+                },
                 12f, textMuted
             ).apply { setPadding(0, dp(4), 0, 0) }
         )
@@ -1533,74 +1646,89 @@ class MainActivity : AppCompatActivity() {
         head.addView(smallTileButton("✕", "Tutup panel izin") { closeApprovalPanel() })
         sheet.addView(head)
 
-        sheet.addView(label(card.title.ifBlank { "Kartu izin Muse" }, 14f, textMain).apply {
-            setPadding(0, dp(14), 0, 0)
-            setLineSpacing(0f, 1.25f)
-        })
-        if (card.checkout) {
+        if (card != null) {
+            if (card.cardName.isNotBlank()) {
+                sheet.addView(label("Akun/card: ${card.cardName}", 13f, mint, bold = true).apply {
+                    setPadding(0, dp(12), 0, 0)
+                })
+            }
+            sheet.addView(label(card.title.ifBlank { "Kartu izin Muse" }, 14f, textMain).apply {
+                setPadding(0, dp(10), 0, 0)
+                setLineSpacing(0f, 1.25f)
+            })
+            if (card.checkout) {
+                sheet.addView(
+                    label(
+                        "Ini kartu belanja/pembayaran. Periksa baik-baik sebelum menyetujui.",
+                        13f, gold, bold = true
+                    ).apply { setPadding(0, dp(12), 0, 0) }
+                )
+            }
             sheet.addView(
                 label(
-                    "Ini kartu belanja/pembayaran. Periksa baik-baik sebelum menyetujui.",
-                    13f, gold, bold = true
-                ).apply { setPadding(0, dp(12), 0, 0) }
+                    "Pilihan di bawah menekan tombol asli di kartu Muse, termasuk bila kartunya dari akun lain.",
+                    12f, textMuted
+                ).apply { setPadding(0, dp(10), 0, dp(6)) }
             )
-        }
-        sheet.addView(
-            label(
-                "Pilihan di bawah menekan tombol asli di kartu Muse.",
-                12f, textMuted
-            ).apply { setPadding(0, dp(10), 0, dp(6)) }
-        )
-
-        if (card.hasAllowOnce) {
-            sheet.addView(pillButton("Setujui sekali") {
-                pressApprovalButton(card.index, "once")
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(10) }
-            })
-        }
-        if (card.hasScopedAlways && !card.checkout) {
-            sheet.addView(pillButton("Selalu izinkan") {
-                pressApprovalButton(card.index, "always")
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(10) }
-            })
-        }
-        if (card.hasDeny) {
-            sheet.addView(pillButton("Tolak") {
-                pressApprovalButton(card.index, "deny")
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(10) }
-            })
+            fun actionRow(labelText: String, kind: String) {
+                sheet.addView(pillButton(labelText) {
+                    pressApprovalButton(card, kind)
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(10) }
+                })
+            }
+            if (card.hasAllowOnce) actionRow("Setujui sekali", "once")
+            if (card.hasScopedAlways && !card.checkout) actionRow("Selalu izinkan", "always")
+            if (card.hasDeny) actionRow("Tolak", "deny")
+            if (card.tabId != currentTabId) {
+                sheet.addView(pillButton("Buka akun ${card.cardName}") {
+                    val owner = cards.firstOrNull { it.id == card.cardId }
+                    val tab = owner?.tabs?.firstOrNull { it.id == card.tabId }
+                    closeApprovalPanel()
+                    if (owner != null && tab != null) openBrowser(owner, tab)
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(10) }
+                })
+            }
         }
 
         // Pengaturan auto-approval: pemilik memilih jenisnya sendiri.
         val prefs = autoPrefs()
         val until = prefs.getLong("auto_until", 0L)
         val active = System.currentTimeMillis() <= until
+        val anyType = prefs.getBoolean("auto_once", false) ||
+            prefs.getBoolean("auto_always", false)
         sheet.addView(label("Auto-approval", 15f, textMain, bold = true).apply {
             setPadding(0, dp(18), 0, dp(4))
         })
         sheet.addView(label(
-            if (active && until == Long.MAX_VALUE) "Aktif terus sampai kamu matikan."
-            else if (active) "Aktif sampai " + java.text.DateFormat.getTimeInstance(
-                java.text.DateFormat.SHORT).format(java.util.Date(until))
-            else "Mati. Pilih lama aktifnya untuk kartu pilihan di bawah.",
-            12f, textMuted))
+            when {
+                active && !anyType ->
+                    "Waktunya aktif, tapi belum ada jenis yang dicentang, jadi izin BELUM otomatis. Centang \"setujui sekali\" di bawah."
+                active && until == Long.MAX_VALUE -> "Aktif terus sampai kamu matikan, di semua akun/card Muse."
+                active -> "Aktif sampai " + java.text.DateFormat.getTimeInstance(
+                    java.text.DateFormat.SHORT).format(java.util.Date(until)) +
+                    ", di semua akun/card Muse."
+                else -> "Mati. Nyalakan di bawah; berlaku di semua akun/card Muse, walau kamu sedang membuka akun lain."
+            },
+            12f, if (active && !anyType) gold else textMuted))
         fun durationRow(labelText: String, untilValue: Long) {
             sheet.addView(pillButton(labelText) {
-                prefs.edit().putLong("auto_until", untilValue).apply()
+                val editor = prefs.edit().putLong("auto_until", untilValue)
+                // Menyalakan waktu sekaligus mencentang "setujui sekali"
+                // bila belum ada jenis terpilih, supaya sekali tekan
+                // langsung benar-benar otomatis.
+                if (untilValue > 0 && !anyType) editor.putBoolean("auto_once", true)
+                editor.apply()
                 closeApprovalPanel()
                 showApprovalPanel()
+                if (untilValue > 0) pollApprovalCards()
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1611,9 +1739,9 @@ class MainActivity : AppCompatActivity() {
         if (active) {
             durationRow("Matikan auto-approval", 0L)
         } else {
-            durationRow("Nyalakan 30 menit", System.currentTimeMillis() + 30 * 60 * 1000L)
-            durationRow("Nyalakan 2 jam", System.currentTimeMillis() + 2 * 60 * 60 * 1000L)
-            durationRow("Nyalakan terus sampai dimatikan", Long.MAX_VALUE)
+            durationRow("Nyalakan 30 menit + setujui sekali", System.currentTimeMillis() + 30 * 60 * 1000L)
+            durationRow("Nyalakan 2 jam + setujui sekali", System.currentTimeMillis() + 2 * 60 * 60 * 1000L)
+            durationRow("Nyalakan terus + setujui sekali", Long.MAX_VALUE)
         }
         autoToggleRow(sheet, "Otomatis: setujui sekali", "auto_once")
         autoToggleRow(sheet, "Otomatis: selalu izinkan", "auto_always")
@@ -1632,22 +1760,28 @@ class MainActivity : AppCompatActivity() {
                     11f, textMuted).apply { setPadding(0, dp(3), 0, 0) })
             }
         }
-        overlay.addView(sheet)
+        overlay.addView(sheetScroll)
         approvalPanel = overlay
-        frame.addView(overlay)
+        root.addView(overlay)
     }
 
-    private fun pressApprovalButton(index: Int, kind: String) {
+    // Menekan tombol asli pada kartu izin di tab/akun pemilik kartu itu,
+    // bukan tab yang sedang dibuka. Mengembalikan true bila klik terkirim.
+    private fun pressApprovalButton(
+        card: ApprovalCard,
+        kind: String,
+        onClicked: (() -> Unit)? = null
+    ): Boolean {
         val now = System.currentTimeMillis()
-        if (now - lastApprovalClickAt < 2500) return
-        lastApprovalClickAt = now
-        val tabId = currentTabId ?: return
-        val wv = webViews[tabId] ?: return
+        if (now - lastApprovalClickAt < 800) return false
+        val wv = webViews[card.tabId] ?: return false
         val safeKind = when (kind) {
             "once", "always", "deny" -> kind
-            else -> return
+            else -> return false
         }
+        lastApprovalClickAt = now
         closeApprovalPanel()
+        val index = card.index
         val script = """
             (function(){
               var cards=window.__cbApprovalCards||[];
@@ -1658,7 +1792,7 @@ class MainActivity : AppCompatActivity() {
               var bs=Array.prototype.slice.call(
                 card.querySelectorAll('button,[role="button"]'));
               for(var i=0;i<bs.length;i++){
-                var label=(bs[i].innerText||bs[i].textContent||'')
+                var label=(bs[i].innerText||bs[i].textContent||bs[i].getAttribute('aria-label')||bs[i].title||'')
                   .replace(/\s+/g,' ').trim();
                 if(classify(label)==='$safeKind'){ bs[i].click(); return 'clicked'; }
               }
@@ -1667,20 +1801,29 @@ class MainActivity : AppCompatActivity() {
         """.trimIndent()
         wv.evaluateJavascript(script) { result ->
             if (result?.contains("clicked") == true) {
-                Toast.makeText(this, "Pilihanmu diteruskan ke kartu Muse.", Toast.LENGTH_SHORT).show()
-            } else {
+                onClicked?.invoke()
                 Toast.makeText(
                     this,
-                    "Kartunya sudah berubah. Tekan perisai lagi untuk melihat yang terbaru.",
+                    "Pilihanmu diteruskan ke kartu Muse" +
+                        if (card.cardName.isNotBlank()) " (${card.cardName})." else ".",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                // Kartu sudah berubah: pindai ulang supaya daftar terbaru.
+                lastAutoApprovalKey = ""
+                Toast.makeText(
+                    this,
+                    "Kartunya sudah berubah. Memindai ulang semua akun…",
                     Toast.LENGTH_LONG
                 ).show()
             }
             approvalHandler.postDelayed({ pollApprovalCards() }, 900)
         }
+        return true
     }
 
     private fun closeApprovalPanel() {
-        approvalPanel?.let { browserFrame?.removeView(it) }
+        approvalPanel?.let { (it.parent as? ViewGroup)?.removeView(it) }
         approvalPanel = null
     }
 
