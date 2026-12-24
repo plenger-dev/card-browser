@@ -1,0 +1,52 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ambil kode
+        uses: actions/checkout@v4
+
+      - name: Pasang Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Pasang Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Rakit APK
+        run: gradle :app:assembleDebug --stacktrace
+
+      - name: Siapkan berkas APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/card-browser.apk
+          ls -lh dist/card-browser.apk
+
+      - name: Terbitkan APK sebagai rilis
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view v0.1.0 >/dev/null 2>&1; then
+            gh release upload v0.1.0 dist/card-browser.apk --clobber
+          else
+            gh release create v0.1.0 dist/card-browser.apk \
+              --title "Card Browser 0.1.0" \
+              --notes "Browser multi-profil pribadi: 3 card sesi terpisah, tab di dalam card, panel cookie lihat dan salin header."
+          fi
