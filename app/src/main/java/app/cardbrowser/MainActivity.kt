@@ -2368,13 +2368,36 @@ class MainActivity : AppCompatActivity() {
                     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
                 useWideViewPort = true
                 loadWithOverviewMode = true
+                // Skala awal: halaman selebar desktop 1280px dimuat
+                // pas selebar layar HP, bisa dicubit zoom sesudahnya.
+                val screenW = resources.displayMetrics.widthPixels
+                setInitialScale((screenW * 100 / 1280).coerceIn(10, 100))
             } else {
                 // null mengembalikan user-agent bawaan WebView (mobile).
                 userAgentString = null
                 useWideViewPort = true
                 loadWithOverviewMode = true
+                setInitialScale(0)
             }
         }
+    }
+
+    /** Mode desktop sungguhan: paksa viewport selebar desktop.
+     *  UA desktop saja tidak cukup, layout responsif situs membaca
+     *  lebar viewport HP. Meta viewport width=1280 disuntikkan tiap
+     *  halaman selesai muat dan tiap navigasi SPA. Mati = tidak
+     *  disuntikkan, reload mengembalikan viewport mobile situs. */
+    private fun injectDesktopViewport(view: WebView, tab: TabState) {
+        if (!tab.desktopMode) return
+        view.evaluateJavascript(
+            "(function(){try{" +
+            "var m=document.querySelector('meta[name=viewport]');" +
+            "if(!m){m=document.createElement('meta');m.name='viewport';" +
+            "(document.head||document.documentElement).appendChild(m);}" +
+            "m.setAttribute('content','width=1280');" +
+            "}catch(e){}})();",
+            null
+        )
     }
 
     /**
@@ -2633,6 +2656,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                if (view != null) injectDesktopViewport(view, tab)
                 onWebViewNavigated(card, tab, view, url)
                 if (view != null && isMuseUrl(url ?: "")) {
                     injectEnterNewline(view)
@@ -2656,6 +2680,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
+                if (view != null) injectDesktopViewport(view, tab)
                 onWebViewNavigated(card, tab, view, url)
             }
         }
