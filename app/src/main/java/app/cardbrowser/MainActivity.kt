@@ -1572,7 +1572,7 @@ class MainActivity : AppCompatActivity() {
     private fun cardView(card: CardState, index: Int): View {
         // Bungkus FrameLayout: CardBgView polos gelap secara bawaan;
         // gambar hanya tampil bila king memasang background custom.
-        val wrapper = FrameLayout(this).apply {
+        val wrapper = CardFrameView(this, bgBitmap(card), card.bgOverlay).apply {
             elevation = dpF(3f)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1585,16 +1585,6 @@ class MainActivity : AppCompatActivity() {
                 true
             }
         }
-        wrapper.addView(CardBgView(
-            this,
-            custom = bgBitmap(card),
-            overlay = card.bgOverlay
-        ).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        })
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(11), dp(12), dp(12))
@@ -4628,11 +4618,12 @@ private class ShieldIconView(context: Context) : View(context) {
 /** Background card dashboard. Bawaan POLOS gelap seperti sebelumnya.
  *  Gambar hanya tampil bila king memasang background custom manual;
  *  overlay gradient ungu + pola pixel hanya bila dinyalakan king. */
-private class CardBgView(
+private class CardFrameView(
     context: Context,
     private val custom: Bitmap?,
     private val overlay: Boolean
-) : View(context) {
+) : FrameLayout(context) {
+    init { setWillNotDraw(false) }
     private val density = resources.displayMetrics.density
     private fun dp(v: Float) = v * density
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -4640,13 +4631,10 @@ private class CardBgView(
         style = Paint.Style.STROKE
     }
 
-    // Background tidak boleh menentukan ukuran card. Tanpa ini, anak
-    // MATCH_PARENT di dalam FrameLayout WRAP_CONTENT di ScrollView
-    // (fillViewport) mengembang setinggi layar dan mendorong card lain
-    // ke bawah. Ukuran akhir tetap mengikuti wrapper saat onLayout.
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        setMeasuredDimension(0, 0)
-    }
+    // Background digambar wrapper sendiri (onDraw sebelum anak), jadi
+    // tidak ada anak MATCH_PARENT yang mengembang setinggi layar di
+    // ScrollView, dan tidak ada view 0x0 yang gagal menggambar.
+    // Ukuran wrapper murni mengikuti isi (box) yang WRAP_CONTENT.
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
