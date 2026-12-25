@@ -233,7 +233,8 @@ class MainActivity : AppCompatActivity() {
             if (tabId in playingSpotifyTabs) continue
             val last = lastTabActiveAt[tabId]
             if (last == null) { lastTabActiveAt[tabId] = now; continue }
-            if (now - last < 30000L) continue
+            if (tabSleepMs < 0L) continue
+            if (now - last < tabSleepMs) continue
             // Simpan URL/judul terakhir sebelum WebView dihancurkan.
             val tab = cards.flatMap { it.tabs }.firstOrNull { it.id == tabId }
             val url = try { wv.url } catch (_: Throwable) { null }
@@ -272,6 +273,10 @@ class MainActivity : AppCompatActivity() {
     // Autoplay video berikutnya YouTube: bawaan mati, pratinjau feed
     // tidak disentuh. Pilihan king tersimpan.
     private var ytAutoplayNext = false
+    // Pengaturan king: tab tidak aktif mati sendiri sesudah waktu
+    // ini. -1 = Tidak pernah (tab Muse tetap hidup, auto-approval
+    // selalu siap). Bawaan 30 detik.
+    private var tabSleepMs = 30000L
     private var miniView: View? = null
     private var miniSignature = ""
     private val ytMeta = mutableMapOf<String, Pair<String, String>>()
@@ -592,6 +597,8 @@ class MainActivity : AppCompatActivity() {
             .getBoolean("adblock_enabled", true)
         ytAutoplayNext = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
             .getBoolean("yt_autoplay_next", false)
+        tabSleepMs = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
+            .getLong("tab_sleep_ms", 30000L)
         loadState()
         PlaybackService.controlListener = playbackControlListener
         root = FrameLayout(this).apply { setBackgroundColor(bg) }
@@ -604,6 +611,46 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- Adblocker + YouTube tetap nyala ----------
     private fun isYouTubeUrl(url: String): Boolean = AdBlocker.isYouTubeHost(hostOf(url))
+
+    private fun tabSleepLabel(): String = when (tabSleepMs) {
+        30000L -> "30 detik"
+        1800000L -> "30 menit"
+        3600000L -> "1 jam"
+        else -> "Tidak pernah"
+    }
+
+    /** Pengaturan waktu tab tidak aktif mati sendiri. Berlaku
+     *  langsung, tersimpan persisten. YouTube/Spotify playing tetap
+     *  dikecualikan di semua pilihan. */
+    private fun showTabSleepSetting() {
+        val options = listOf(
+            "30 detik" to 30000L,
+            "30 menit" to 1800000L,
+            "1 jam" to 3600000L,
+            "Tidak pernah" to -1L
+        )
+        val labels = options.map {
+            (if (it.second == tabSleepMs) "\u2713 " else "") + it.first
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Tab tidak aktif mati sendiri")
+            .setItems(labels) { _, which ->
+                tabSleepMs = options[which].second
+                getSharedPreferences("card_browser", Context.MODE_PRIVATE)
+                    .edit().putLong("tab_sleep_ms", tabSleepMs).apply()
+                // Berlaku langsung: hitung ulang dari sekarang agar
+                // pilihan lebih lama tidak langsung membunuh tab.
+                val now = System.currentTimeMillis()
+                for (tabId in webViews.keys) lastTabActiveAt[tabId] = now
+                Toast.makeText(
+                    this,
+                    "Tab tidur: ${tabSleepLabel()}.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
 
     private fun toggleAdBlock() {
         adBlockEnabled = !adBlockEnabled
@@ -2389,6 +2436,7 @@ class MainActivity : AppCompatActivity() {
         toggleRow("▶", "Autoplay video berikutnya", { ytAutoplayNext }) {
             toggleYtAutoplay()
         }
+        row("💤", "Tab tidur: ${tabSleepLabel()}") { showTabSleepSetting() }
         dialog.setContentView(sheet)
         dialog.setCanceledOnTouchOutside(true)
         dialog.window?.apply {
