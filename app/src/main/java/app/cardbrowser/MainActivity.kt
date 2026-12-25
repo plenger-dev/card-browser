@@ -14,7 +14,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
+import android.graphics.Shader
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -52,6 +57,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -94,7 +100,9 @@ data class CardState(
     var used: Boolean = false,
     var avatarPath: String = "",
     var avatarSource: String = "",
-    var avatarManual: Boolean = false
+    var avatarManual: Boolean = false,
+    var bgPath: String = "",
+    var bgOverlay: Boolean = false
 ) {
     init {
         if (activeTabId.isBlank() && tabs.isNotEmpty()) activeTabId = tabs.first().id
@@ -163,6 +171,13 @@ class MainActivity : AppCompatActivity() {
     }
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private var adBlockEnabled = true
+    // Autoplay video berikutnya YouTube: bawaan mati, pratinjau feed
+    // tidak disentuh. Pilihan king tersimpan.
+    private var ytAutoplayNext = false
+    private var miniView: View? = null
+    private var miniSignature = ""
+    private val ytMeta = mutableMapOf<String, Pair<String, String>>()
+    private val ytThumbCache = mutableMapOf<String, Bitmap>()
     private val playingYtTabs = mutableSetOf<String>()
     private var ytServiceRunning = false
     // Pause dari notifikasi: service tetap hidup dengan tombol Play,
@@ -183,8 +198,6 @@ class MainActivity : AppCompatActivity() {
             ytHandler.postDelayed(this, 2000)
         }
     }
-    private var backButton: View? = null
-    private var forwardButton: View? = null
     // Sesi unduhan blob:/data: yang sedang berjalan, dikunci token acak
     // sekali pakai yang hanya dibuat saat DownloadListener terpicu klik
     // unduh pengguna. Bridge JS menolak semua panggilan tanpa token ini.
@@ -192,6 +205,8 @@ class MainActivity : AppCompatActivity() {
     private val ytAdblockHandlers = mutableMapOf<String, ScriptHandler>()
     private var pendingAvatarCardId: String? = null
     private val avatarBitmaps = mutableMapOf<String, Bitmap>()
+    private val bgBitmaps = mutableMapOf<String, Bitmap>()
+    private var pendingBgCardId: String? = null
     private val lastAvatarCheckAt = mutableMapOf<String, Long>()
 
     // Pemilih foto/video bawaan Android (seperti galeri), bukan file manager.
@@ -215,6 +230,50 @@ class MainActivity : AppCompatActivity() {
     private val avatarPicker = registerForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri -> onAvatarPicked(uri) }
+    private val bgDocPicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> onBgPicked(uri) }
+    private val bgPicker = registerForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri -> onBgPicked(uri) }
+
+    private fun onBgPicked(uri: Uri?) {
+        val prefs = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
+        val cardId = pendingBgCardId ?: prefs.getString("pending_bg_card", null)
+        pendingBgCardId = null
+        prefs.edit().remove("pending_bg_card").apply()
+        if (uri != null && cardId != null) {
+            val card = cards.firstOrNull { it.id == cardId }
+            if (card != null) {
+                if (saveBgFromUri(card, uri)) {
+                    saveState(durable = true)
+                    Toast.makeText(this, "Background ${card.name} diganti.", Toast.LENGTH_SHORT).show()
+                    refreshCurrentUi()
+                } else {
+                    Toast.makeText(this, "Gambar background gagal disimpan.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun launchBgPicker(card: CardState) {
+        pendingBgCardId = card.id
+        getSharedPreferences("card_browser", Context.MODE_PRIVATE).edit()
+            .putString("pending_bg_card", card.id).commit()
+        try {
+            bgPicker.launch(
+                PickVisualMediaRequest(
+                    ActivityResultContracts.PickVisualMedia.ImageOnly
+                )
+            )
+        } catch (_: Exception) {
+            try {
+                bgDocPicker.launch(arrayOf("image/*"))
+            } catch (_: Exception) {
+                Toast.makeText(this, "Pemilih foto tidak tersedia di HP ini.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     private fun onAvatarPicked(uri: Uri?) {
         // pendingAvatarCardId disimpan persisten: proses bisa mati saat
@@ -278,6 +337,8 @@ class MainActivity : AppCompatActivity() {
         migrateAutoPresetV6()
         adBlockEnabled = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
             .getBoolean("adblock_enabled", true)
+        ytAutoplayNext = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
+            .getBoolean("yt_autoplay_next", false)
         loadState()
         PlaybackService.controlListener = playbackControlListener
         root = FrameLayout(this).apply { setBackgroundColor(bg) }
@@ -310,6 +371,93 @@ class MainActivity : AppCompatActivity() {
         }
         webViews[currentTabId]?.reload()
     }
+
+    private fun toggleYtAutoplay() {
+        ytAutoplayNext = !ytAutoplayNext
+        getSharedPreferences("card_browser", Context.MODE_PRIVATE)
+            .edit().putBoolean("yt_autoplay_next", ytAutoplayNext).apply()
+        Toast.makeText(
+            this,
+            if (ytAutoplayNext) "Autoplay video berikutnya nyala."
+            else "Autoplay video berikutnya mati. Pratinjau feed tetap nyala.",
+            Toast.LENGTH_SHORT
+        ).show()
+        for ((_, wv) in webViews) {
+            if (isYouTubeUrl(wv.url ?: "")) {
+                wv.evaluateJavascript(youtubeAutoplayJs(), null)
+            }
+        }
+    }
+
+    /** Matikan autoplay video berikutnya di halaman watch YouTube:
+     *  klik toggle autoplay player bila masih nyala, dan tahan video
+     *  tepat sebelum ended supaya player tidak lanjut ke rekomendasi.
+     *  Pratinjau feed tidak disentuh (hanya halaman /watch). */
+    private fun youtubeAutoplayJs(): String = """
+        (function(){
+          window.__cbAutoplayNext = $ytAutoplayNext;
+          if (window.__cbAutoplayGuard) {
+            if (window.__cbAutoplayTick) window.__cbAutoplayTick();
+            return;
+          }
+          window.__cbAutoplayGuard = true;
+          var heldSrc = '', allowFinish = false;
+          function isWatch(){
+            return location.pathname.indexOf('/watch') === 0 ||
+              location.hostname === 'youtu.be';
+          }
+          function mainVideo(){
+            return document.querySelector('#movie_player video') ||
+              document.querySelector('ytm-player video') ||
+              (isWatch() ? document.querySelector('video') : null);
+          }
+          function tick(){
+            try {
+              if (window.__cbAutoplayNext || !isWatch()) return;
+              var t = document.querySelector(
+                '.ytp-autonav-toggle-button[aria-checked="true"]');
+              if (t) t.click();
+              var btns = document.querySelectorAll(
+                'button[aria-label*="Autoplay"],button[aria-label*="Putar otomatis"]');
+              for (var i = 0; i < btns.length; i++) {
+                var a = (btns[i].getAttribute('aria-label') || '').toLowerCase();
+                if (/(on|nyala|aktif)/.test(a) && !/(off|mati)/.test(a)) btns[i].click();
+              }
+            } catch (e) {}
+          }
+          window.__cbAutoplayTick = tick;
+          setInterval(tick, 1000);
+          document.addEventListener('timeupdate', function(e){
+            try {
+              if (window.__cbAutoplayNext || !isWatch()) return;
+              var v = e.target;
+              if (!v || v.tagName !== 'VIDEO' || v !== mainVideo()) return;
+              if (!isFinite(v.duration) || v.duration < 5) return;
+              var src = v.currentSrc || location.href;
+              if (src !== heldSrc) { heldSrc = src; allowFinish = false; }
+              if (!allowFinish && v.duration - v.currentTime < 0.35 &&
+                  v.currentTime > 1) {
+                v.pause();
+                window.__cbAutoplayHeld = src;
+              }
+            } catch (err) {}
+          }, true);
+          document.addEventListener('play', function(e){
+            try {
+              var v = e.target;
+              if (v && v.tagName === 'VIDEO' &&
+                  window.__cbAutoplayHeld &&
+                  (v.currentSrc || location.href) === window.__cbAutoplayHeld &&
+                  isFinite(v.duration) && v.duration - v.currentTime < 1) {
+                // King menekan play lagi sesudah ditahan: izinkan selesai.
+                allowFinish = true;
+                window.__cbAutoplayHeld = '';
+              }
+            } catch (err) {}
+          }, true);
+          tick();
+        })();
+    """.trimIndent()
 
     /** Pasang adblock YouTube sejak document-start (sebelum skrip halaman
      *  jalan) khusus origin YouTube. Fallback injeksi biasa di
@@ -466,6 +614,112 @@ class MainActivity : AppCompatActivity() {
             stopService(intent)
             ytServiceRunning = false
         }
+        updateMiniplayer()
+    }
+
+    /** Miniplayer YouTube melayang di pojok bawah dalam aplikasi saat
+     *  video playing/paused tapi king sedang di tab lain/dashboard.
+     *  Isi thumbnail + judul + Pause/Play + X; ketuk balik ke tab YT.
+     *  Video hidupnya tetap di tab YT (audio tidak dobel). */
+    private fun updateMiniplayer() {
+        if (!::root.isInitialized) return
+        val ytTabId = playingYtTabs.firstOrNull()
+            ?: if (ytPausedByUser) lastYtTabId else null
+        val cardTab = ytTabId?.let { id ->
+            cards.firstNotNullOfOrNull { c ->
+                c.tabs.firstOrNull { it.id == id }?.let { c to it }
+            }
+        }
+        val show = cardTab != null && webViews.containsKey(ytTabId) &&
+            currentTabId != ytTabId
+        if (!show) {
+            miniView?.let { (it.parent as? ViewGroup)?.removeView(it) }
+            miniView = null; miniSignature = ""
+            return
+        }
+        val (card, tab) = cardTab!!
+        val playing = ytTabId in playingYtTabs && !ytPausedByUser
+        val videoId = Regex("[?&]v=([A-Za-z0-9_-]{6,})")
+            .find(webViews[ytTabId]?.url ?: tab.url)?.groupValues?.get(1)
+            ?: Regex("youtu\\.be/([A-Za-z0-9_-]{6,})")
+                .find(webViews[ytTabId]?.url ?: tab.url)?.groupValues?.get(1)
+        val thumb = videoId?.let { ytThumbCache[it] }
+        val signature = "$ytTabId|$playing|${tab.title}|${thumb != null}|$videoId"
+        if (miniView != null && miniView!!.parent === root &&
+            signature == miniSignature) return
+        miniSignature = signature
+        miniView?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#1C1C22"), Color.parseColor("#0A0A0A"))
+            ).apply {
+                cornerRadius = dpF(16f)
+                setStroke(dp(1), Color.parseColor("#46465A"))
+            }
+            elevation = dpF(8f)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = FrameLayout.LayoutParams(dp(272), dp(76)).apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+                marginEnd = dp(12); bottomMargin = dp(14)
+            }
+            isClickable = true
+            setOnClickListener { openBrowser(card, tab) }
+        }
+        if (thumb != null) {
+            box.addView(ImageView(this).apply {
+                setImageBitmap(thumb)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = LinearLayout.LayoutParams(dp(92), dp(60)).apply {
+                    marginEnd = dp(8)
+                }
+            })
+        }
+        box.addView(label(
+            tab.title.ifBlank { "YouTube" }, 12f, textMain, bold = true
+        ).apply {
+            maxLines = 3
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+        })
+        box.addView(label(if (playing) "❚❚" else "▶", 16f, textMain, bold = true).apply {
+            gravity = Gravity.CENTER
+            contentDescription = if (playing) "Pause YouTube" else "Play YouTube"
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(44))
+            isClickable = true
+            setOnClickListener {
+                handlePlaybackControl(
+                    if (playing) PlaybackService.ACTION_PAUSE
+                    else PlaybackService.ACTION_PLAY
+                )
+            }
+        })
+        box.addView(label("✕", 16f, textMain, bold = true).apply {
+            gravity = Gravity.CENTER
+            contentDescription = "Stop miniplayer YouTube"
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(44))
+            isClickable = true
+            setOnClickListener { handlePlaybackControl(PlaybackService.ACTION_STOP) }
+        })
+        miniView = box
+        root.addView(box)
+        if (videoId != null && thumb == null) {
+            Thread {
+                try {
+                    val bmp = java.net.URL(
+                        "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+                    ).openStream().use { BitmapFactory.decodeStream(it) }
+                    if (bmp != null) {
+                        ytThumbCache[videoId] = bmp
+                        runOnUiThread { miniSignature = ""; updateMiniplayer() }
+                    }
+                } catch (_: Exception) {
+                }
+            }.start()
+        }
     }
 
     // ---------- Penyimpanan card/tab ----------
@@ -506,7 +760,9 @@ class MainActivity : AppCompatActivity() {
                     used = o.optBoolean("used", inferredUsed),
                     avatarPath = o.optString("avatarPath", ""),
                     avatarSource = o.optString("avatarSource", ""),
-                    avatarManual = o.optBoolean("avatarManual", false)
+                    avatarManual = o.optBoolean("avatarManual", false),
+                    bgPath = o.optString("bgPath", ""),
+                    bgOverlay = o.optBoolean("bgOverlay", false)
                 )
             }
         } catch (_: Exception) {
@@ -519,6 +775,11 @@ class MainActivity : AppCompatActivity() {
             val fallback = File(filesDir, "avatar_${card.id}.png")
             if (card.avatarPath.isBlank() && fallback.isFile) {
                 card.avatarPath = fallback.absolutePath
+                recoveredAvatar = true
+            }
+            val bgFallback = File(filesDir, "cardbg_${card.id}.jpg")
+            if (card.bgPath.isBlank() && bgFallback.isFile) {
+                card.bgPath = bgFallback.absolutePath
                 recoveredAvatar = true
             }
         }
@@ -547,6 +808,8 @@ class MainActivity : AppCompatActivity() {
                     .put("avatarPath", card.avatarPath)
                     .put("avatarSource", card.avatarSource)
                     .put("avatarManual", card.avatarManual)
+                    .put("bgPath", card.bgPath)
+                    .put("bgOverlay", card.bgOverlay)
                     .put("tabs", tabsArr)
             )
         }
@@ -654,6 +917,68 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ---------- Background custom per card ----------
+    private fun bgFile(card: CardState): File = File(filesDir, "cardbg_${card.id}.jpg")
+
+    private fun bgBitmap(card: CardState): Bitmap? {
+        bgBitmaps[card.id]?.takeIf { !it.isRecycled }?.let { return it }
+        val fallback = bgFile(card)
+        if (card.bgPath.isBlank() && fallback.isFile) {
+            card.bgPath = fallback.absolutePath
+            saveState(durable = true)
+        }
+        for (path in listOf(card.bgPath, fallback.absolutePath)
+            .filter { it.isNotBlank() }.distinct()) {
+            val bmp = try { BitmapFactory.decodeFile(path) } catch (_: Exception) { null }
+            if (bmp != null) {
+                bgBitmaps[card.id] = bmp
+                return bmp
+            }
+        }
+        return null
+    }
+
+    private fun saveBgFromUri(card: CardState, uri: Uri): Boolean {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            } ?: return false
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= 1080) sample *= 2
+            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bmp = contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, options)
+            } ?: return false
+            // Kecilkan ke lebar maks 1080 dan simpan JPEG terkompresi di
+            // penyimpanan internal aplikasi saja (tidak masuk repo).
+            val scaled = if (bmp.width > 1080) {
+                Bitmap.createScaledBitmap(
+                    bmp, 1080, (bmp.height * 1080f / bmp.width).toInt().coerceAtLeast(1), true
+                )
+            } else bmp
+            val target = bgFile(card)
+            val temp = File(filesDir, "cardbg_${card.id}.tmp.jpg")
+            FileOutputStream(temp).use { out ->
+                if (!scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)) {
+                    temp.delete(); return false
+                }
+                out.flush(); out.channel.force(true)
+            }
+            if (BitmapFactory.decodeFile(temp.absolutePath) == null) {
+                temp.delete(); return false
+            }
+            if (target.exists() && !target.delete()) { temp.delete(); return false }
+            if (!temp.renameTo(target)) { temp.delete(); return false }
+            card.bgPath = target.absolutePath
+            bgBitmaps[card.id] = scaled
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun refreshCurrentUi() {
         val card = currentCard()
         val tab = currentTab()
@@ -753,7 +1078,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun tabTile(
         card: CardState, tab: TabState, active: Boolean,
-        showLabel: Boolean, tileDp: Int = 44, onClick: () -> Unit
+        showLabel: Boolean, tileDp: Int = 44,
+        labelColor: Int = textMuted, onClick: () -> Unit
     ): View {
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -784,7 +1110,7 @@ class MainActivity : AppCompatActivity() {
         }
         wrap.addView(icon)
         if (showLabel) {
-            wrap.addView(label(shortTitle(tab), 10f, textMuted).apply {
+            wrap.addView(label(shortTitle(tab), 10f, labelColor).apply {
                 gravity = Gravity.CENTER
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
@@ -795,7 +1121,7 @@ class MainActivity : AppCompatActivity() {
         return wrap
     }
 
-    private fun addTabTile(tileDp: Int = 44, showLabel: Boolean = true, onClick: () -> Unit): View {
+    private fun addTabTile(tileDp: Int = 44, showLabel: Boolean = true, labelColor: Int = textMuted, onClick: () -> Unit): View {
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -818,7 +1144,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { onClick() }
         })
         if (showLabel) {
-            wrap.addView(label("Tab baru", 10f, textMuted).apply {
+            wrap.addView(label("Tab baru", 10f, labelColor).apply {
                 gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(dp(52), ViewGroup.LayoutParams.WRAP_CONTENT)
                     .apply { topMargin = dp(3) }
@@ -924,6 +1250,42 @@ class MainActivity : AppCompatActivity() {
         ""
     }
 
+    /** Tombol shield approval satu style: lingkaran gelap, shield garis
+     *  putih, centang aksen ungu, badge merah jumlah kartu menunggu. */
+    private fun shieldApprovalButton(sizeDp: Int): FrameLayout {
+        val container = FrameLayout(this).apply {
+            contentDescription = "Kartu izin Muse dan pengaturan auto-approval"
+            isClickable = true
+            isFocusable = false
+            isFocusableInTouchMode = false
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+            setOnClickListener { showApprovalPanel() }
+        }
+        container.addView(ShieldIconView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        })
+        val badgeSize = if (sizeDp >= 34) 16 else 13
+        val badge = label("1", if (sizeDp >= 34) 9f else 8f, Color.WHITE, bold = true).apply {
+            visibility = View.GONE
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#FF5A4E"))
+                setStroke(dp(2), bg)
+            }
+            layoutParams = FrameLayout.LayoutParams(dp(badgeSize), dp(badgeSize)).apply {
+                gravity = Gravity.TOP or Gravity.END
+            }
+        }
+        container.addView(badge)
+        shieldButton = container
+        shieldBadge = badge
+        return container
+    }
+
     // ---------- Layar awal card ----------
     private fun showHome() {
         // Lepaskan fokus/IME dari WebView sebelum dashboard menggantikannya.
@@ -968,7 +1330,10 @@ class MainActivity : AppCompatActivity() {
             ).apply { topMargin = dp(2) }
         })
         header.addView(titles)
-        // Tambah card: logo grid + plus digambar vektor, putih di hitam.
+        header.addView(shieldApprovalButton(38).apply {
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        })
+        // Tambah card: logo grid + badge plus ungu, satu style shield.
         header.addView(AddCardIconView(this).apply {
             contentDescription = "Tambah card baru, sesi baru"
             layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
@@ -1008,7 +1373,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         column.addView(label(
-            "Tekan ikon tambah card untuk card sesi baru. Tekan lama card untuk menghapusnya. Tekan lama ikon Muse untuk ganti avatar akun atau tutup tab.",
+            "Tekan ikon tambah card untuk card sesi baru. Tekan lama card untuk ganti background atau menghapusnya. Tekan lama ikon Muse untuk ganti avatar akun atau tutup tab.",
             10f, textMuted
         ).apply {
             gravity = Gravity.CENTER
@@ -1019,6 +1384,7 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(scroll)
         addGlobalApprovalOverlays()
+        updateMiniplayer()
         startApprovalPolling()
     }
 
@@ -1051,11 +1417,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun cardView(card: CardState, index: Int): View {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = clayCard(20)
+        // Bungkus FrameLayout: CardBgView polos gelap secara bawaan;
+        // gambar hanya tampil bila king memasang background custom.
+        val wrapper = FrameLayout(this).apply {
             elevation = dpF(3f)
-            setPadding(dp(12), dp(11), dp(12), dp(12))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(10) }
@@ -1063,9 +1428,26 @@ class MainActivity : AppCompatActivity() {
             isFocusable = true
             setOnClickListener { openBrowser(card, card.activeTab()) }
             setOnLongClickListener {
-                confirmDeleteCard(card)
+                showCardMenu(card)
                 true
             }
+        }
+        wrapper.addView(CardBgView(
+            this,
+            custom = bgBitmap(card),
+            overlay = card.bgOverlay
+        ).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        })
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(11), dp(12), dp(12))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
 
         val header = LinearLayout(this).apply {
@@ -1103,7 +1485,7 @@ class MainActivity : AppCompatActivity() {
         box.addView(header)
         box.addView(label(
             "Sesi ${('A' + index)} · ${card.tabs.size} tab · beda login dari card lain",
-            11f, textMuted
+            11f, Color.parseColor("#D8D0E8")
         ).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1118,14 +1500,52 @@ class MainActivity : AppCompatActivity() {
         }
         val strip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         for (tab in card.tabs) {
-            strip.addView(tabTile(card, tab, tab.id == card.activeTabId, showLabel = true) {
+            strip.addView(tabTile(
+                card, tab, tab.id == card.activeTabId, showLabel = true,
+                labelColor = Color.parseColor("#E6E0F5")
+            ) {
                 openBrowser(card, tab)
             })
         }
-        strip.addView(addTabTile { promptNewTab(card) })
+        strip.addView(addTabTile(labelColor = Color.parseColor("#E6E0F5")) { promptNewTab(card) })
         stripScroll.addView(strip)
         box.addView(stripScroll)
-        return box
+        wrapper.addView(box)
+        return wrapper
+    }
+
+    /** Menu tekan lama card: background custom + edit + hapus, satu pintu. */
+    private fun showCardMenu(card: CardState) {
+        val options = mutableListOf(
+            "Ganti background ${card.name}",
+            "Overlay gradient + pixel: " + if (card.bgOverlay) "nyala" else "mati"
+        )
+        if (card.bgPath.isNotBlank()) options += "Hapus background ${card.name}"
+        options += "Edit nama card"
+        options += "Hapus card"
+        AlertDialog.Builder(this)
+            .setTitle(card.name)
+            .setItems(options.toTypedArray()) { _, which ->
+                when (options[which]) {
+                    "Ganti background ${card.name}" -> launchBgPicker(card)
+                    "Hapus background ${card.name}" -> {
+                        try { File(card.bgPath).delete() } catch (_: Exception) {}
+                        try { bgFile(card).delete() } catch (_: Exception) {}
+                        card.bgPath = ""
+                        bgBitmaps.remove(card.id)
+                        saveState(durable = true)
+                        refreshCurrentUi()
+                    }
+                    "Edit nama card" -> editCardName(card)
+                    "Hapus card" -> confirmDeleteCard(card)
+                    else -> {
+                        card.bgOverlay = !card.bgOverlay
+                        saveState(durable = true)
+                        refreshCurrentUi()
+                    }
+                }
+            }
+            .show()
     }
 
     private fun editCardName(card: CardState) {
@@ -1135,9 +1555,39 @@ class MainActivity : AppCompatActivity() {
             inputType = InputType.TYPE_CLASS_TEXT
             hint = "Nama card"
         }
-        AlertDialog.Builder(this)
+        lateinit var dialog: AlertDialog
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(6), dp(20), dp(4))
+            addView(input)
+            fun row(text: String, action: () -> Unit) {
+                addView(label(text, 15f, accent, bold = true).apply {
+                    setPadding(dp(2), dp(13), dp(2), dp(13))
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener { dialog.dismiss(); action() }
+                })
+            }
+            row("Ganti background") { launchBgPicker(card) }
+            row("Overlay gradient + pixel: " + if (card.bgOverlay) "nyala" else "mati") {
+                card.bgOverlay = !card.bgOverlay
+                saveState(durable = true)
+                refreshCurrentUi()
+            }
+            if (card.bgPath.isNotBlank()) {
+                row("Hapus background") {
+                    try { File(card.bgPath).delete() } catch (_: Exception) {}
+                    try { bgFile(card).delete() } catch (_: Exception) {}
+                    card.bgPath = ""
+                    bgBitmaps.remove(card.id)
+                    saveState(durable = true)
+                    refreshCurrentUi()
+                }
+            }
+        }
+        dialog = AlertDialog.Builder(this)
             .setTitle("Edit card")
-            .setView(input)
+            .setView(content)
             .setNegativeButton("Batal", null)
             .setNeutralButton("Hapus card") { _, _ -> confirmDeleteCard(card) }
             .setPositiveButton("Simpan") { _, _ ->
@@ -1149,7 +1599,8 @@ class MainActivity : AppCompatActivity() {
                     if (currentCardId == null) showHome()
                 }
             }
-            .show()
+            .create()
+        dialog.show()
     }
 
     private fun confirmDeleteCard(card: CardState) {
@@ -1176,7 +1627,12 @@ class MainActivity : AppCompatActivity() {
         if (card.avatarPath.isNotBlank()) {
             try { File(card.avatarPath).delete() } catch (_: Exception) {}
         }
+        if (card.bgPath.isNotBlank()) {
+            try { File(card.bgPath).delete() } catch (_: Exception) {}
+        }
+        try { bgFile(card).delete() } catch (_: Exception) {}
         avatarBitmaps.remove(card.id)
+        bgBitmaps.remove(card.id)
         cards.remove(card)
         if (multiProfileSupported) {
             try {
@@ -1211,6 +1667,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun closeTab(card: CardState, tab: TabState) {
+        if (tab.id in playingYtTabs || tab.id == lastYtTabId) {
+            playingYtTabs.remove(tab.id)
+            if (lastYtTabId == tab.id) lastYtTabId = null
+            ytPausedByUser = false
+            updatePlaybackService()
+        }
         webViews.remove(tab.id)?.let { wv ->
             (wv.parent as? ViewGroup)?.removeView(wv)
             wv.stopLoading()
@@ -1259,8 +1721,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Header super ramping satu baris (~34dp): tab kecil + tile
-        // tambah, spacer, back, forward, menu titik tiga. Tanpa kolom URL;
-        // buka alamat ada di menu titik tiga.
+        // tambah, spacer, shield approval, menu titik tiga. Tombol
+        // back/forward < > dihapus; back lewat tombol/gestur HP.
+        // Shield di bar atas: posisi tetap di semua tab dan tidak
+        // geser saat keyboard buka. Tanpa kolom URL.
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1288,21 +1752,12 @@ class MainActivity : AppCompatActivity() {
         top.addView(stripScroll)
         refreshTabStrip()
 
-        backButton = iconButton("back", "Kembali", 26) {
-            webViews[currentTabId]?.let { if (it.canGoBack()) it.goBack() }
-        }.apply {
-            isFocusable = false
-            isFocusableInTouchMode = false
-            (layoutParams as LinearLayout.LayoutParams).marginStart = dp(2)
-        }
-        top.addView(backButton)
-        forwardButton = iconButton("forward", "Maju", 26) {
-            webViews[currentTabId]?.let { if (it.canGoForward()) it.goForward() }
-        }.apply {
-            isFocusable = false
-            isFocusableInTouchMode = false
-        }
-        top.addView(forwardButton)
+        top.addView(shieldApprovalButton(26).apply {
+            (layoutParams as LinearLayout.LayoutParams).apply {
+                marginStart = dp(2)
+                marginEnd = dp(4)
+            }
+        })
         top.addView(label("⋮", 18f, textMain, bold = true).apply {
             gravity = Gravity.CENTER
             contentDescription = "Menu browser"
@@ -1345,6 +1800,7 @@ class MainActivity : AppCompatActivity() {
         updateNavButtons()
         root.addView(frame)
         addGlobalApprovalOverlays()
+        updateMiniplayer()
         // Minta fokus sesudah frame benar-benar terpasang; overlay latar
         // tidak boleh mencuri fokus dari WebView aktif.
         frame.post { webViews[tab.id]?.requestFocus() }
@@ -1352,36 +1808,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateNavButtons() {
-        val wv = webViews[currentTabId]
-        // Ikon back/forward digambar ulang mengikuti bisa/tidaknya navigasi.
-        val parentBack = backButton?.parent as? ViewGroup
-        val parentForward = forwardButton?.parent as? ViewGroup
-        if (parentBack != null && backButton != null) {
-            val idx = parentBack.indexOfChild(backButton)
-            val canBack = wv?.canGoBack() == true
-            val fresh = iconButton("back", "Kembali", 26, canBack) {
-                webViews[currentTabId]?.let { if (it.canGoBack()) it.goBack() }
-            }.apply {
-                isFocusable = false
-                isFocusableInTouchMode = false
-            }
-            parentBack.removeView(backButton)
-            parentBack.addView(fresh, idx)
-            backButton = fresh
-        }
-        if (parentForward != null && forwardButton != null) {
-            val idx = parentForward.indexOfChild(forwardButton)
-            val canForward = wv?.canGoForward() == true
-            val fresh = iconButton("forward", "Maju", 26, canForward) {
-                webViews[currentTabId]?.let { if (it.canGoForward()) it.goForward() }
-            }.apply {
-                isFocusable = false
-                isFocusableInTouchMode = false
-            }
-            parentForward.removeView(forwardButton)
-            parentForward.addView(fresh, idx)
-            forwardButton = fresh
-        }
+        // Tombol back/forward < > sudah dihapus dari header (diganti
+        // shield approval). Navigasi back tetap lewat onBackPressed.
     }
 
     private fun promptEditUrl() {
@@ -1411,8 +1839,7 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    /** Menu titik tiga header. Auto-approval sengaja tidak di sini;
-     *  perisai melayang tetap jalur terpisah. */
+    /** Menu titik tiga header. Auto-approval lewat shield bar atas. */
     private fun showBrowserMenu(card: CardState) {
         val tab = currentTab()
         val dialog = Dialog(this)
@@ -1466,6 +1893,9 @@ class MainActivity : AppCompatActivity() {
         }
         row("🛡", if (adBlockEnabled) "Adblocker ✓" else "Adblocker mati") {
             toggleAdBlock()
+        }
+        row("▶", if (ytAutoplayNext) "Autoplay video berikutnya ✓" else "Autoplay video berikutnya mati") {
+            toggleYtAutoplay()
         }
         dialog.setContentView(sheet)
         dialog.setCanceledOnTouchOutside(true)
@@ -1758,8 +2188,11 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (view != null && isMuseUrl(url ?: "")) injectMuseKeepAlive(view)
                 // Cadangan bila document-start script tidak didukung WebView.
-                if (view != null && adBlockEnabled && isYouTubeUrl(url ?: "")) {
-                    view.evaluateJavascript(AdBlocker.youtubeAdblockJs, null)
+                if (view != null && isYouTubeUrl(url ?: "")) {
+                    view.evaluateJavascript(youtubeAutoplayJs(), null)
+                    if (adBlockEnabled) {
+                        view.evaluateJavascript(AdBlocker.youtubeAdblockJs, null)
+                    }
                     view.evaluateJavascript(AdBlocker.youtubeKeepAliveJs, null)
                 }
             }
@@ -1778,6 +2211,7 @@ class MainActivity : AppCompatActivity() {
                     view.evaluateJavascript(AdBlocker.cosmeticJs, null)
                 }
                 if (view != null && isYouTubeUrl(url ?: "")) {
+                    view.evaluateJavascript(youtubeAutoplayJs(), null)
                     view.evaluateJavascript(AdBlocker.youtubeKeepAliveJs, null)
                     if (adBlockEnabled) {
                         view.evaluateJavascript(AdBlocker.youtubeAdblockJs, null)
@@ -1914,8 +2348,9 @@ class MainActivity : AppCompatActivity() {
         fun suggestName(token: String?, name: String?) {
             val session = sessionFor(token) ?: return
             val clean = sanitizeFileName(name ?: "")
-            // Hanya terima saran nama bila nama dari listener masih generik.
-            if (clean.isNotBlank() && isGenericFileName(session.fileName)) {
+            // Nama atribut download dari halaman (nama file asli Muse)
+            // prioritas utama, menimpa tebakan dari blob URL.
+            if (clean.isNotBlank() && !isGenericFileName(clean)) {
                 session.fileName = clean
             }
         }
@@ -1964,9 +2399,17 @@ class MainActivity : AppCompatActivity() {
         return session
     }
 
-    private fun isGenericFileName(name: String): Boolean =
-        name.isBlank() || name == "download" || name == "download.bin" ||
-            name.startsWith("download.")
+    private fun isGenericFileName(name: String): Boolean {
+        if (name.isBlank() || name == "download" || name == "download.bin" ||
+            name.startsWith("download.")) return true
+        val base = name.substringBeforeLast('.')
+        // Nama kode acak (UUID / hex panjang) bukan nama file asli.
+        if (Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+                .matches(base)) return true
+        if (base.length >= 24 && Regex("^[0-9a-fA-F_-]+$").matches(base) &&
+            base.any { it.isDigit() }) return true
+        return false
+    }
 
     private fun sanitizeFileName(raw: String): String {
         var name = raw.substringAfterLast('/').substringAfterLast('\\').trim()
@@ -2893,7 +3336,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
         root.addView(holder, 0)
-        addFloatingShieldButton(root)
+        // Shield melayang lama dihapus: shield sekarang tetap di bar
+        // atas header (dan dashboard), tidak geser kena keyboard.
         updateShieldVisibility()
     }
 
@@ -3457,7 +3901,7 @@ class MainActivity : AppCompatActivity() {
         shieldBadge?.text = count.toString()
         shieldBadge?.visibility = if (count > 0) View.VISIBLE else View.GONE
         shieldButton?.visibility = View.VISIBLE
-        shieldButton?.alpha = if (count > 0) 1f else 0.55f
+        shieldButton?.alpha = 1f
     }
 
     private fun showApprovalPanel() {
@@ -3978,11 +4422,157 @@ private class AddCardIconView(context: Context) : View(context) {
         val cx = w * 0.72f
         val cy = h * 0.72f
         val r = w * 0.20f
-        fill.color = Color.WHITE
+        fill.color = Color.parseColor("#8B5CF6")
         canvas.drawCircle(cx, cy, r, fill)
-        stroke.color = Color.BLACK
+        stroke.color = Color.WHITE
         stroke.strokeWidth = dp(2.2f)
         canvas.drawLine(cx - r * 0.45f, cy, cx + r * 0.45f, cy, stroke)
         canvas.drawLine(cx, cy - r * 0.45f, cx, cy + r * 0.45f, stroke)
+    }
+}
+
+/** Ikon shield approval satu style dengan ikon tambah card:
+ *  lingkaran gelap, shield garis putih, centang aksen ungu. */
+private class ShieldIconView(context: Context) : View(context) {
+    private val density = resources.displayMetrics.density
+    private fun dp(v: Float) = v * density
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = minOf(width, height) / 2f - dp(1f)
+        fill.color = Color.parseColor("#1C1C22")
+        canvas.drawCircle(cx, cy, r, fill)
+        stroke.color = Color.parseColor("#46465A")
+        stroke.strokeWidth = dp(1f)
+        canvas.drawCircle(cx, cy, r, stroke)
+        val s = r * 0.52f
+        val path = Path().apply {
+            moveTo(cx, cy - s)
+            lineTo(cx + s * 0.78f, cy - s * 0.62f)
+            lineTo(cx + s * 0.78f, cy + s * 0.15f)
+            quadraticTo(cx + s * 0.78f, cy + s * 0.72f, cx, cy + s)
+            quadraticTo(cx - s * 0.78f, cy + s * 0.72f, cx - s * 0.78f, cy + s * 0.15f)
+            lineTo(cx - s * 0.78f, cy - s * 0.62f)
+            close()
+        }
+        stroke.color = Color.WHITE
+        stroke.strokeWidth = maxOf(dp(1.6f), r * 0.09f)
+        canvas.drawPath(path, stroke)
+        stroke.color = Color.parseColor("#A882FF")
+        stroke.strokeWidth = maxOf(dp(2f), r * 0.13f)
+        val check = Path().apply {
+            moveTo(cx - s * 0.38f, cy)
+            lineTo(cx - s * 0.08f, cy + s * 0.34f)
+            lineTo(cx + s * 0.45f, cy - s * 0.34f)
+        }
+        canvas.drawPath(check, stroke)
+    }
+}
+
+/** Background card dashboard. Bawaan POLOS gelap seperti sebelumnya.
+ *  Gambar hanya tampil bila king memasang background custom manual;
+ *  overlay gradient ungu + pola pixel hanya bila dinyalakan king. */
+private class CardBgView(
+    context: Context,
+    private val custom: Bitmap?,
+    private val overlay: Boolean
+) : View(context) {
+    private val density = resources.displayMetrics.density
+    private fun dp(v: Float) = v * density
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0 || h <= 0) return
+        val radius = dp(20f)
+        val clip = Path().apply {
+            addRoundRect(RectF(0f, 0f, w, h), radius, radius, Path.Direction.CW)
+        }
+        canvas.save()
+        canvas.clipPath(clip)
+        if (custom == null || custom.isRecycled) {
+            // Default polos gelap, tanpa gradient ungu/pixel/karakter.
+            paint.shader = LinearGradient(
+                0f, 0f, w, h,
+                Color.parseColor("#141414"), Color.parseColor("#0A0A0A"),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(0f, 0f, w, h, paint)
+            paint.shader = null
+        } else {
+            // Gambar custom: crop tengah memenuhi card.
+            val scale = maxOf(w / custom.width, h / custom.height)
+            val dw = custom.width * scale
+            val dh = custom.height * scale
+            val left = (w - dw) / 2f
+            val top = (h - dh) / 2f
+            canvas.drawBitmap(
+                custom, null,
+                RectF(left, top, left + dw, top + dh), paint
+            )
+            // Gelapkan agar teks/tab tetap terbaca.
+            paint.shader = LinearGradient(
+                0f, 0f, w, 0f,
+                Color.argb(175, 0, 0, 0), Color.argb(70, 0, 0, 0),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(0f, 0f, w, h, paint)
+            paint.shader = LinearGradient(
+                0f, h * 0.45f, 0f, h,
+                Color.TRANSPARENT, Color.argb(150, 0, 0, 0),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(0f, 0f, w, h, paint)
+            paint.shader = null
+            if (overlay) {
+                paint.shader = LinearGradient(
+                    w * 0.35f, 0f, w, 0f,
+                    Color.TRANSPARENT, Color.argb(120, 139, 92, 246),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(0f, 0f, w, h, paint)
+                paint.shader = null
+                // Pola pixel deterministik di sisi kanan.
+                val cell = dp(13f)
+                var seed = 7
+                var gx = w * 0.52f
+                while (gx < w) {
+                    var gy = 0f
+                    while (gy < h) {
+                        seed = (seed * 1103515245 + 12345) and 0x7fffffff
+                        if (seed % 100 < 42) {
+                            paint.color = Color.argb(
+                                40 + seed % 70, 196, 160, 255
+                            )
+                            canvas.drawRect(
+                                gx, gy, gx + cell * 0.72f, gy + cell * 0.72f, paint
+                            )
+                        }
+                        gy += cell
+                    }
+                    gx += cell
+                }
+            }
+        }
+        canvas.restore()
+        stroke.color = Color.parseColor("#262626")
+        stroke.strokeWidth = dp(1f)
+        canvas.drawRoundRect(
+            RectF(dp(0.5f), dp(0.5f), w - dp(0.5f), h - dp(0.5f)),
+            radius, radius, stroke
+        )
     }
 }
