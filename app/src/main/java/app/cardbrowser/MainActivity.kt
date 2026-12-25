@@ -143,6 +143,19 @@ class MainActivity : AppCompatActivity() {
     private val webViews = mutableMapOf<String, WebView>()
     private var currentCardId: String? = null
     private var currentTabId: String? = null
+    // Batas tombol kembali per tab: indeks riwayat WebView saat tab
+    // dibuka dari dashboard / pindah tab. Back tidak boleh menelusuri
+    // riwayat sebelum batas ini (halaman akun/sesi lama), sesudah
+    // halaman awal tab langsung kembali ke daftar card.
+    private val backFloorByTab = mutableMapOf<String, Int>()
+    // Tumpukan URL sesi tab ini, untuk navigasi SPA yang mengganti URL
+    // tanpa menambah indeks riwayat WebView (replaceState).
+    private val navStackByTab = mutableMapOf<String, MutableList<String>>()
+    private var backLoadTabId: String? = null
+    private var backLoadUrl: String? = null
+    // Tab yang baru kembali manual ke halaman awal sesi: back
+    // berikutnya langsung dashboard, bukan entri hasil muat ulang.
+    private var manualBackAtStartTabId: String? = null
     private var browserFrame: FrameLayout? = null
     private var webContainer: FrameLayout? = null
     private var tabStrip: LinearLayout? = null
@@ -1831,6 +1844,62 @@ class MainActivity : AppCompatActivity() {
     private fun currentTab(): TabState? =
         currentCard()?.tabs?.firstOrNull { it.id == currentTabId }
 
+    /** Catat halaman awal sesi tab ini sebagai batas tombol kembali. */
+    private fun resetBackBoundary(tab: TabState) {
+        val wv = webViews[tab.id]
+        val index = try {
+            wv?.copyBackForwardList()?.currentIndex ?: 0
+        } catch (_: Exception) {
+            0
+        }
+        backFloorByTab[tab.id] = maxOf(0, index)
+        val startUrl = wv?.url?.takeIf { it.startsWith("http") }
+            ?: tab.url.takeIf { it.startsWith("http") }
+        navStackByTab[tab.id] =
+            if (startUrl.isNullOrBlank()) mutableListOf()
+            else mutableListOf(startUrl)
+        if (backLoadTabId == tab.id) {
+            backLoadTabId = null
+            backLoadUrl = null
+        }
+        if (manualBackAtStartTabId == tab.id) {
+            manualBackAtStartTabId = null
+        }
+    }
+
+    /** Lacak URL sesi tab ini untuk back SPA tanpa indeks riwayat. */
+    private fun trackNavigation(tab: TabState, view: WebView?, url: String?) {
+        if (url.isNullOrBlank() || !url.startsWith("http")) return
+        if (backLoadTabId == tab.id) {
+            // Muat ulang halaman sebelumnya oleh tombol kembali sendiri:
+            // jangan dorong URL baru, batas digeser ke entri hasil muat.
+            backLoadTabId = null
+            backLoadUrl = null
+            val index = try {
+                view?.copyBackForwardList()?.currentIndex ?: 0
+            } catch (_: Exception) {
+                0
+            }
+            backFloorByTab[tab.id] = maxOf(0, index)
+            manualBackAtStartTabId = tab.id
+            return
+        }
+        val stack = navStackByTab.getOrPut(tab.id) { mutableListOf() }
+        when {
+            stack.isEmpty() -> stack.add(url)
+            stack.last() == url -> Unit
+            stack.size >= 2 && stack[stack.size - 2] == url ->
+                stack.removeAt(stack.size - 1)
+            else -> {
+                stack.add(url)
+                if (stack.size > 50) stack.removeAt(0)
+                if (manualBackAtStartTabId == tab.id) {
+                    manualBackAtStartTabId = null
+                }
+            }
+        }
+    }
+
     private fun openBrowser(card: CardState, tab: TabState) {
         if (!multiProfileSupported) {
             AlertDialog.Builder(this)
@@ -1844,6 +1913,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
         card.used = true
+        if (currentCardId == null || currentTabId != tab.id) {
+            resetBackBoundary(tab)
+        }
         currentCardId = card.id
         currentTabId = tab.id
         card.activeTabId = tab.id
@@ -2434,6 +2506,7 @@ class MainActivity : AppCompatActivity() {
     private fun onWebViewNavigated(
         card: CardState, tab: TabState, view: WebView?, url: String?
     ) {
+        trackNavigation(tab, view, url)
         if (!url.isNullOrBlank() && !url.startsWith("data:")) {
             tab.url = url
         }
@@ -4400,12 +4473,40 @@ class MainActivity : AppCompatActivity() {
             approvalPanel != null -> closeApprovalPanel()
             cookiePanel != null -> closeCookiePanel()
             currentCardId != null -> {
-                val wv = webViews[currentTabId]
-                if (wv?.canGoBack() == true) {
-                    wv.goBack()
-                } else {
-                    syncCurrentTab()
-                    showHome()
+                val tabId = currentTabId
+                val wv = webViews[tabId]
+                val floor = if (tabId != null) backFloorByTab[tabId] ?: 0 else 0
+                val index = try {
+                    wv?.copyBackForwardList()?.currentIndex ?: 0
+                } catch (_: Exception) {
+                    0
+                }
+                val stack = if (tabId != null) navStackByTab[tabId] else null
+                when {
+                    manualBackAtStartTabId == tabId &&
+                        (stack == null || stack.size <= 1) -> {
+                        manualBackAtStartTabId = null
+                        syncCurrentTab()
+                        showHome()
+                    }
+                    // Berurutan dalam satu tab saja, tidak melewati
+                    // halaman awal saat tab dibuka.
+                    wv != null && wv.canGoBack() && index > floor ->
+                        wv.goBack()
+                    // SPA mengganti URL tanpa indeks riwayat baru:
+                    // kembali ke URL sesi sebelumnya secara manual.
+                    wv != null && tabId != null && stack != null &&
+                        stack.size >= 2 -> {
+                        stack.removeAt(stack.size - 1)
+                        val target = stack.last()
+                        backLoadTabId = tabId
+                        backLoadUrl = target
+                        wv.loadUrl(target)
+                    }
+                    else -> {
+                        syncCurrentTab()
+                        showHome()
+                    }
                 }
             }
             else -> super.onBackPressed()
