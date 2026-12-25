@@ -173,6 +173,23 @@ class MainActivity : AppCompatActivity() {
     private var lastAutoApprovalKey = ""
     private var lastAutoApprovalAt = 0L
     private val approvalHandler = Handler(Looper.getMainLooper())
+    // Polling adaptif hemat baterai/panas: cepat (1,5 dtk) hanya sesaat
+    // sesudah navigasi, saat kartu terdeteksi, atau sesudah klik otomatis;
+    // diam di depan 6 dtk; aplikasi di latar 20 dtk (tetap menangkap
+    // kartu izin, hanya lebih lambat). Dulu 1,5 dtk terus-menerus
+    // memindai semua tab Muse = HP anget.
+    private var appInForeground = true
+    private var approvalFastUntil = 0L
+    private val approvalInjectedAt = mutableMapOf<String, Long>()
+    private fun approvalPollInterval(): Long {
+        val now = System.currentTimeMillis()
+        return when {
+            !appInForeground -> 20000L
+            pendingApprovals.isNotEmpty() || now < approvalFastUntil ||
+                now - lastAutoApprovalAt < 30000L -> 1500L
+            else -> 6000L
+        }
+    }
     private val approvalPoll = object : Runnable {
         override fun run() {
             try {
@@ -181,7 +198,7 @@ class MainActivity : AppCompatActivity() {
                 // Satu kegagalan sesaat tidak boleh mematikan pemindai
                 // kartu izin selamanya.
             } finally {
-                approvalHandler.postDelayed(this, 1500)
+                approvalHandler.postDelayed(this, approvalPollInterval())
             }
         }
     }
@@ -3717,6 +3734,8 @@ class MainActivity : AppCompatActivity() {
     // Auto-approval hanya bila pemilik menyalakannya di panel.
 
     private fun startApprovalPolling() {
+        // Navigasi/buka tab: mode cepat sesaat, lalu melambat sendiri.
+        approvalFastUntil = System.currentTimeMillis() + 30000L
         approvalHandler.removeCallbacks(approvalPoll)
         approvalHandler.postDelayed(approvalPoll, 800)
     }
@@ -4187,8 +4206,14 @@ class MainActivity : AppCompatActivity() {
             return
         }
         for ((card, tab, wv) in targets) {
-            injectEnterNewline(wv)
-            injectMuseKeepAlive(wv)
+            // Skrip penjaga cukup dipasang ulang tiap 60 dtk per tab
+            // (halaman SPA tidak memuat ulang dokumen), bukan tiap poll.
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - (approvalInjectedAt[tab.id] ?: 0L) > 60000L) {
+                approvalInjectedAt[tab.id] = nowMs
+                injectEnterNewline(wv)
+                injectMuseKeepAlive(wv)
+            }
             maybeDetectAvatar(card, tab, wv)
             wv.evaluateJavascript(approvalScanScript()) { result ->
                 try {
@@ -4211,6 +4236,10 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                     approvalsByTab[tab.id] = found
+                    if (found.isNotEmpty()) {
+                        approvalFastUntil =
+                            System.currentTimeMillis() + 30000L
+                    }
                     // Kartu dari tab yang sedang dibuka didahulukan.
                     pendingApprovals = approvalsByTab.values.flatten()
                         .sortedBy { if (it.tabId == currentTabId) 0 else 1 }
@@ -4754,7 +4783,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        appInForeground = true
+        approvalFastUntil = System.currentTimeMillis() + 15000L
+    }
+
     override fun onPause() {
+        appInForeground = false
         super.onPause()
         syncCurrentTab()
         if (multiProfileSupported) {
@@ -5080,6 +5116,14 @@ private class BgCropView(
     private fun dp(v: Float) = v * density
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val cachedClipPath = Path()
+    private var cachedClipFrame: RectF? = null
+    private var cachedShadeH: LinearGradient? = null
+    private var cachedShadeV: LinearGradient? = null
+    private val cachedStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.WHITE
+    }
     private val frame = RectF()
     private var scale = 1f
     private var minScale = 1f
@@ -5150,7 +5194,7 @@ private class BgCropView(
                         offsetY = midY - imgY * scale +
                             (midY - lastPinchMidY)
                         clampOffset()
-                        invalidate()
+                        postInvalidateOnAnimation()
                     }
                     lastPinchDist = dist
                     lastPinchMidX = midX
@@ -5160,7 +5204,7 @@ private class BgCropView(
                     offsetY += event.y - lastY
                     lastX = event.x; lastY = event.y
                     clampOffset()
-                    invalidate()
+                    postInvalidateOnAnimation()
                 }
             }
             MotionEvent.ACTION_POINTER_UP -> {
@@ -5242,32 +5286,35 @@ private class BgCropView(
         canvas.drawRect(0f, frame.top, frame.left, frame.bottom, paint)
         canvas.drawRect(frame.right, frame.top, w, frame.bottom, paint)
         // Penggelapan teks yang sama seperti dashboard, di dalam bingkai.
+        // Path/gradient/paint di-cache: onDraw jalan tiap gerakan jari,
+        // alokasi baru tiap frame bikin editor berat/panas.
         canvas.save()
-        val clip = Path().apply {
-            addRoundRect(frame, dp(20f), dp(20f), Path.Direction.CW)
+        if (cachedClipFrame != frame) {
+            cachedClipFrame = RectF(frame)
+            cachedClipPath.reset()
+            cachedClipPath.addRoundRect(frame, dp(20f), dp(20f), Path.Direction.CW)
+            cachedShadeH = LinearGradient(
+                frame.left, 0f, frame.right, 0f,
+                Color.argb(175, 0, 0, 0), Color.argb(70, 0, 0, 0),
+                Shader.TileMode.CLAMP
+            )
+            cachedShadeV = LinearGradient(
+                0f, frame.top + frame.height() * 0.45f, 0f, frame.bottom,
+                Color.TRANSPARENT, Color.argb(150, 0, 0, 0),
+                Shader.TileMode.CLAMP
+            )
         }
-        canvas.clipPath(clip)
-        paint.shader = LinearGradient(
-            frame.left, 0f, frame.right, 0f,
-            Color.argb(175, 0, 0, 0), Color.argb(70, 0, 0, 0),
-            Shader.TileMode.CLAMP
-        )
+        canvas.clipPath(cachedClipPath)
+        paint.shader = cachedShadeH
         canvas.drawRect(frame, paint)
-        paint.shader = LinearGradient(
-            0f, frame.top + frame.height() * 0.45f, 0f, frame.bottom,
-            Color.TRANSPARENT, Color.argb(150, 0, 0, 0),
-            Shader.TileMode.CLAMP
-        )
+        paint.shader = cachedShadeV
         canvas.drawRect(frame, paint)
         paint.shader = null
         drawPreview(canvas)
         canvas.restore()
         // Bingkai putih + sudut tebal seperti contoh crop wallpaper.
-        val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            color = Color.WHITE
-            strokeWidth = dp(1.5f)
-        }
+        val stroke = cachedStrokePaint
+        stroke.strokeWidth = dp(1.5f)
         canvas.drawRect(frame, stroke)
         stroke.strokeWidth = dp(4f)
         stroke.strokeCap = Paint.Cap.SQUARE
