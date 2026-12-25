@@ -630,15 +630,15 @@ class MainActivity : AppCompatActivity() {
                 c.tabs.firstOrNull { it.id == id }?.let { c to it }
             }
         }
-        val show = cardTab != null && webViews.containsKey(ytTabId) &&
-            currentTabId != ytTabId
+        val show = cardTab != null && ytTabId != null &&
+            webViews.containsKey(ytTabId) && currentTabId != ytTabId
         if (!show) {
             miniView?.let { (it.parent as? ViewGroup)?.removeView(it) }
             miniView = null; miniSignature = ""
             return
         }
         val (card, tab) = cardTab!!
-        val playing = ytTabId in playingYtTabs && !ytPausedByUser
+        val playing = ytTabId != null && ytTabId in playingYtTabs && !ytPausedByUser
         val videoId = Regex("[?&]v=([A-Za-z0-9_-]{6,})")
             .find(webViews[ytTabId]?.url ?: tab.url)?.groupValues?.get(1)
             ?: Regex("youtu\\.be/([A-Za-z0-9_-]{6,})")
