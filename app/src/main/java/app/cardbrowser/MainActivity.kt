@@ -2429,13 +2429,13 @@ class MainActivity : AppCompatActivity() {
                 // Skala awal: halaman selebar desktop 1280px dimuat
                 // pas selebar layar HP, bisa dicubit zoom sesudahnya.
                 val screenW = resources.displayMetrics.widthPixels
-                setInitialScale((screenW * 100 / 1280).coerceIn(10, 100))
+                wv.setInitialScale((screenW * 100 / 1280).coerceIn(10, 100))
             } else {
                 // null mengembalikan user-agent bawaan WebView (mobile).
                 userAgentString = null
                 useWideViewPort = true
                 loadWithOverviewMode = true
-                setInitialScale(0)
+                wv.setInitialScale(0)
             }
         }
     }
