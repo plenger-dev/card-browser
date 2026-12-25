@@ -89,7 +89,8 @@ data class TabState(
     val id: String = UUID.randomUUID().toString(),
     var url: String = "",
     var title: String = "Tab baru",
-    var desktopMode: Boolean = false
+    var desktopMode: Boolean = false,
+    var iconPath: String = ""
 )
 
 data class CardState(
@@ -207,6 +208,9 @@ class MainActivity : AppCompatActivity() {
     private val avatarBitmaps = mutableMapOf<String, Bitmap>()
     private val bgBitmaps = mutableMapOf<String, Bitmap>()
     private var pendingBgCardId: String? = null
+    private var pendingIconCardId: String? = null
+    private var pendingIconTabId: String? = null
+    private val tabIconBitmaps = mutableMapOf<String, Bitmap>()
     private val lastAvatarCheckAt = mutableMapOf<String, Long>()
 
     // Pemilih foto/video bawaan Android (seperti galeri), bukan file manager.
@@ -236,6 +240,71 @@ class MainActivity : AppCompatActivity() {
     private val bgPicker = registerForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri -> onBgPicked(uri) }
+    // Pemilih ikon tab sendiri, terpisah dari avatar/background supaya
+    // hasil pilihan tidak tertukar handler-nya.
+    private val iconDocPicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> onTabIconPicked(uri) }
+    private val iconPicker = registerForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri -> onTabIconPicked(uri) }
+
+    private fun onTabIconPicked(uri: Uri?) {
+        val prefs = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
+        val cardId = pendingIconCardId ?: prefs.getString("pending_icon_card", null)
+        val tabId = pendingIconTabId ?: prefs.getString("pending_icon_tab", null)
+        pendingIconCardId = null
+        pendingIconTabId = null
+        prefs.edit().remove("pending_icon_card").remove("pending_icon_tab").apply()
+        if (uri == null) return
+        val card = cards.firstOrNull { it.id == cardId }
+        val tab = card?.tabs?.firstOrNull { it.id == tabId }
+        if (card == null || tab == null) {
+            Toast.makeText(this, "Tab tujuan ikon tidak ditemukan.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        // Izin URI dokumen dipertahankan selama proses penyalinan.
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (_: Exception) {
+        }
+        if (saveTabIconFromUri(card, tab, uri)) {
+            saveState(durable = true)
+            Toast.makeText(this, "Ikon tab diganti.", Toast.LENGTH_SHORT).show()
+            refreshCurrentUi()
+        } else {
+            Toast.makeText(
+                this, "Gambar ikon gagal disimpan, coba gambar lain.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun launchTabIconPicker(card: CardState, tab: TabState) {
+        pendingIconCardId = card.id
+        pendingIconTabId = tab.id
+        getSharedPreferences("card_browser", Context.MODE_PRIVATE).edit()
+            .putString("pending_icon_card", card.id)
+            .putString("pending_icon_tab", tab.id).commit()
+        try {
+            iconPicker.launch(
+                PickVisualMediaRequest(
+                    ActivityResultContracts.PickVisualMedia.ImageOnly
+                )
+            )
+        } catch (_: Exception) {
+            try {
+                iconDocPicker.launch(arrayOf("image/*"))
+            } catch (_: Exception) {
+                Toast.makeText(
+                    this, "Pemilih foto tidak tersedia di HP ini.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
 
     private fun onBgPicked(uri: Uri?) {
         val prefs = getSharedPreferences("card_browser", Context.MODE_PRIVATE)
@@ -743,7 +812,8 @@ class MainActivity : AppCompatActivity() {
                         id = t.optString("id", UUID.randomUUID().toString()),
                         url = t.optString("url", ""),
                         title = t.optString("title", "Tab baru"),
-                        desktopMode = t.optBoolean("desktopMode", false)
+                        desktopMode = t.optBoolean("desktopMode", false),
+                        iconPath = t.optString("iconPath", "")
                     )
                 }
                 if (tabs.isEmpty()) tabs += TabState()
@@ -797,6 +867,7 @@ class MainActivity : AppCompatActivity() {
                         .put("url", tab.url)
                         .put("title", tab.title)
                         .put("desktopMode", tab.desktopMode)
+                        .put("iconPath", tab.iconPath)
                 )
             }
             arr.put(
@@ -895,26 +966,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveAvatarFromUri(card: CardState, uri: Uri): Boolean {
-        return try {
-            // Foto galeri bisa sangat besar. Decode penuh dapat gagal/OOM;
-            // baca ukuran dulu lalu downsample sebelum dipotong persegi.
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, bounds)
-            } ?: return false
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
-            var sample = 1
-            while (bounds.outWidth / (sample * 2) >= 512 &&
-                bounds.outHeight / (sample * 2) >= 512
-            ) sample *= 2
-            val options = BitmapFactory.Options().apply { inSampleSize = sample }
-            val bmp = contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, options)
-            } ?: return false
-            saveAvatarBitmap(card, bmp)
-        } catch (_: Exception) {
-            false
-        }
+        val bmp = decodePickedImage(uri, 512) ?: return false
+        return saveAvatarBitmap(card, bmp)
     }
 
     // ---------- Background custom per card ----------
@@ -940,19 +993,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun saveBgFromUri(card: CardState, uri: Uri): Boolean {
         return try {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, bounds)
-            } ?: return false
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
-            var sample = 1
-            while (bounds.outWidth / (sample * 2) >= 1080) sample *= 2
-            val options = BitmapFactory.Options().apply { inSampleSize = sample }
-            val bmp = contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, options)
-            } ?: return false
-            // Kecilkan ke lebar maks 1080 dan simpan JPEG terkompresi di
-            // penyimpanan internal aplikasi saja (tidak masuk repo).
+            val bmp = decodePickedImage(uri, 1080) ?: return false
             val scaled = if (bmp.width > 1080) {
                 Bitmap.createScaledBitmap(
                     bmp, 1080, (bmp.height * 1080f / bmp.width).toInt().coerceAtLeast(1), true
@@ -1092,20 +1133,21 @@ class MainActivity : AppCompatActivity() {
             tab.title.equals("Muse", true)
         val icon = SiteIconView(
             this, tab.url, tab.title, active,
-            avatar = if (isMuseTab) avatarBitmap(card) else null
+            avatar = tabIconBitmap(card, tab)
+                ?: if (isMuseTab) avatarBitmap(card) else null
         ).apply {
             layoutParams = LinearLayout.LayoutParams(dp(tileDp), dp(tileDp))
             elevation = dpF(2f)
             setOnClickListener { onClick() }
             setOnLongClickListener {
-                if (isMuseTab) showMuseTabMenu(card, tab) else confirmCloseTab(card, tab)
+                showTabMenu(card, tab, isMuseTab)
                 true
             }
         }
         // Tekan lama di mana pun pada tile (ikon/label) membuka menu yang
         // sama; sebelumnya hanya ikon kecilnya, gampang meleset ke card.
         wrap.setOnLongClickListener {
-            if (isMuseTab) showMuseTabMenu(card, tab) else confirmCloseTab(card, tab)
+            showTabMenu(card, tab, isMuseTab)
             true
         }
         wrap.addView(icon)
@@ -1153,16 +1195,29 @@ class MainActivity : AppCompatActivity() {
         return wrap
     }
 
-    private fun showMuseTabMenu(card: CardState, tab: TabState) {
-        val options = mutableListOf(
-            "Pilih avatar akun ${card.name} dari foto",
-            "Tutup tab"
-        )
-        if (card.avatarPath.isNotBlank()) options.add(1, "Hapus avatar ${card.name}")
+    /** Tekan lama ikon tab: menu edit ikon/profil yang jelas untuk
+     *  semua tab, bukan hanya Muse. */
+    private fun showTabMenu(card: CardState, tab: TabState, isMuseTab: Boolean) {
+        val options = mutableListOf("Ganti ikon dari galeri")
+        if (tab.iconPath.isNotBlank()) options += "Hapus ikon custom"
+        if (isMuseTab) {
+            options += "Pilih avatar akun ${card.name} dari foto"
+            if (card.avatarPath.isNotBlank()) options += "Hapus avatar ${card.name}"
+        }
+        options += "Tutup tab"
         AlertDialog.Builder(this)
-            .setTitle("Tab Muse · ${card.name}")
+            .setTitle("${shortTitle(tab)} · ${card.name}")
             .setItems(options.toTypedArray()) { _, which ->
                 when (options[which]) {
+                    "Ganti ikon dari galeri" -> launchTabIconPicker(card, tab)
+                    "Hapus ikon custom" -> {
+                        try { File(tab.iconPath).delete() } catch (_: Exception) {}
+                        try { tabIconFile(card, tab).delete() } catch (_: Exception) {}
+                        tab.iconPath = ""
+                        tabIconBitmaps.remove(tab.id)
+                        saveState(durable = true)
+                        refreshCurrentUi()
+                    }
                     "Tutup tab" -> confirmCloseTab(card, tab)
                     "Hapus avatar ${card.name}" -> {
                         try { File(card.avatarPath).delete() } catch (_: Exception) {}
@@ -1178,6 +1233,104 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             .show()
+    }
+
+    // ---------- Ikon custom per tab ----------
+    private fun tabIconFile(card: CardState, tab: TabState): File =
+        File(filesDir, "tabicon_${card.id}_${tab.id}.png")
+
+    private fun tabIconBitmap(card: CardState, tab: TabState): Bitmap? {
+        tabIconBitmaps[tab.id]?.takeIf { !it.isRecycled }?.let { return it }
+        val fallback = tabIconFile(card, tab)
+        if (tab.iconPath.isBlank() && fallback.isFile) {
+            tab.iconPath = fallback.absolutePath
+            saveState(durable = true)
+        }
+        for (path in listOf(tab.iconPath, fallback.absolutePath)
+            .filter { it.isNotBlank() }.distinct()) {
+            val bmp = try { BitmapFactory.decodeFile(path) } catch (_: Exception) { null }
+            if (bmp != null) {
+                tabIconBitmaps[tab.id] = bmp
+                return bmp
+            }
+        }
+        return null
+    }
+
+    private fun decodePickedImage(uri: Uri, maxSide: Int): Bitmap? {
+        // Jalur 1: decode bertahap dengan downsample (foto galeri besar).
+        try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            }
+            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                var sample = 1
+                while (bounds.outWidth / (sample * 2) >= maxSide &&
+                    bounds.outHeight / (sample * 2) >= maxSide
+                ) sample *= 2
+                val options = BitmapFactory.Options().apply { inSampleSize = sample }
+                val bmp = contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, options)
+                }
+                if (bmp != null) return bmp
+            }
+        } catch (_: Exception) {
+        }
+        // Jalur 2: ImageDecoder (format yang BitmapFactory gagal baca,
+        // misalnya sebagian WebP/HEIC dari galeri).
+        if (Build.VERSION.SDK_INT >= 28) {
+            try {
+                val source = android.graphics.ImageDecoder.createSource(
+                    contentResolver, uri
+                )
+                return android.graphics.ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator =
+                        android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                    val w = info.size.width
+                    val h = info.size.height
+                    if (w > maxSide * 2 || h > maxSide * 2) {
+                        val scale = (maxSide * 2).toFloat() / maxOf(w, h)
+                        decoder.setTargetSize(
+                            (w * scale).toInt().coerceAtLeast(1),
+                            (h * scale).toInt().coerceAtLeast(1)
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    private fun saveTabIconFromUri(card: CardState, tab: TabState, uri: Uri): Boolean {
+        return try {
+            val bmp = decodePickedImage(uri, 512) ?: return false
+            if (bmp.width <= 0 || bmp.height <= 0) return false
+            val side = minOf(bmp.width, bmp.height)
+            val square = Bitmap.createBitmap(
+                bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side
+            )
+            val scaled = Bitmap.createScaledBitmap(square, 256, 256, true)
+            val target = tabIconFile(card, tab)
+            val temp = File(filesDir, "tabicon_${card.id}_${tab.id}.tmp.png")
+            FileOutputStream(temp).use { out ->
+                if (!scaled.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                    temp.delete(); return false
+                }
+                out.flush(); out.channel.force(true)
+            }
+            if (BitmapFactory.decodeFile(temp.absolutePath) == null) {
+                temp.delete(); return false
+            }
+            if (target.exists() && !target.delete()) { temp.delete(); return false }
+            if (!temp.renameTo(target)) { temp.delete(); return false }
+            tab.iconPath = target.absolutePath
+            tabIconBitmaps[tab.id] = scaled
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     /** Kotak kecil untuk membuka situs baru di tab baru, tanpa kolom alamat tetap. */
@@ -1609,6 +1762,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun deleteCard(card: CardState) {
         for (tab in card.tabs) {
+            try { File(tab.iconPath).delete() } catch (_: Exception) {}
+            try { tabIconFile(card, tab).delete() } catch (_: Exception) {}
+            tabIconBitmaps.remove(tab.id)
             approvalsByTab.remove(tab.id)
             webViews.remove(tab.id)?.let { wv ->
                 (wv.parent as? ViewGroup)?.removeView(wv)
