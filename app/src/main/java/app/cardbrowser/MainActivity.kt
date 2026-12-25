@@ -1474,14 +1474,6 @@ class MainActivity : AppCompatActivity() {
         header.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
-        if (index == 0) {
-            header.addView(label("AKTIF", 10f, accentDark, bold = true).apply {
-                gravity = Gravity.CENTER
-                background = clayMint()
-                elevation = dpF(4f)
-                setPadding(dp(8), dp(4), dp(8), dp(4))
-            })
-        }
         box.addView(header)
         box.addView(label(
             "Sesi ${('A' + index)} · ${card.tabs.size} tab · beda login dari card lain",
