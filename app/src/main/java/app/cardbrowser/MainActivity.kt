@@ -619,37 +619,83 @@ class MainActivity : AppCompatActivity() {
         else -> "Tidak pernah"
     }
 
-    /** Pengaturan waktu tab tidak aktif mati sendiri. Berlaku
-     *  langsung, tersimpan persisten. YouTube/Spotify playing tetap
-     *  dikecualikan di semua pilihan. */
-    private fun showTabSleepSetting() {
+    /** Pengaturan waktu tab tidak aktif mati sendiri, tertanam di
+     *  panel Izin Muse (shield) supaya bisa diubah kapan saja dari
+     *  dashboard maupun dari dalam halaman. Berlaku langsung untuk
+     *  semua card, tersimpan persisten. YouTube/Spotify playing
+     *  tetap dikecualikan di semua pilihan. */
+    private fun addTabSleepSetting(sheet: LinearLayout) {
         val options = listOf(
-            "30 detik" to 30000L,
-            "30 menit" to 1800000L,
+            "30 dtk" to 30000L,
+            "30 mnt" to 1800000L,
             "1 jam" to 3600000L,
-            "Tidak pernah" to -1L
+            "Tak pernah" to -1L
         )
-        val labels = options.map {
-            (if (it.second == tabSleepMs) "\u2713 " else "") + it.first
-        }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("Tab tidak aktif mati sendiri")
-            .setItems(labels) { _, which ->
-                tabSleepMs = options[which].second
-                getSharedPreferences("card_browser", Context.MODE_PRIVATE)
-                    .edit().putLong("tab_sleep_ms", tabSleepMs).apply()
-                // Berlaku langsung: hitung ulang dari sekarang agar
-                // pilihan lebih lama tidak langsung membunuh tab.
-                val now = System.currentTimeMillis()
-                for (tabId in webViews.keys) lastTabActiveAt[tabId] = now
-                Toast.makeText(
-                    this,
-                    "Tab tidur: ${tabSleepLabel()}.",
-                    Toast.LENGTH_SHORT
-                ).show()
+        // Ringkas hemat tempat di bagian atas panel: satu baris berisi
+        // label kecil + empat tombol sejajar. Yang aktif berbingkai
+        // terang, ketuk langsung ganti + tersimpan. YouTube/Spotify
+        // yang lagi bunyi tetap dikecualikan (di tabReaper).
+        val buttons = mutableListOf<android.widget.TextView>()
+        fun paint() {
+            for ((i, b) in buttons.withIndex()) {
+                val on = options[i].second == tabSleepMs
+                b.setTextColor(if (on) Color.WHITE else textMuted)
+                b.background = GradientDrawable().apply {
+                    cornerRadius = dpF(999f)
+                    setColor(if (on) Color.parseColor("#262626") else surface)
+                    setStroke(
+                        dp(if (on) 2 else 1),
+                        if (on) Color.WHITE else border
+                    )
+                }
             }
-            .setNegativeButton("Batal", null)
-            .show()
+        }
+        val rowLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        }
+        rowLayout.addView(label("Tab tidur", 12f, textMain, bold = true).apply {
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(8) }
+        })
+        for ((idx, option) in options.withIndex()) {
+            val b = label(option.first, 11f, textMain, bold = true).apply {
+                gravity = Gravity.CENTER
+                maxLines = 1
+                setPadding(dp(2), dp(7), dp(2), dp(7))
+                isClickable = true
+                isFocusable = true
+                contentDescription = "Tab tidur: " +
+                    if (option.second < 0) "Tidak pernah" else option.first
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                ).apply { if (idx < options.lastIndex) marginEnd = dp(4) }
+                setOnClickListener {
+                    tabSleepMs = option.second
+                    getSharedPreferences("card_browser", Context.MODE_PRIVATE)
+                        .edit().putLong("tab_sleep_ms", tabSleepMs).apply()
+                    val now = System.currentTimeMillis()
+                    for (tabId in webViews.keys) lastTabActiveAt[tabId] = now
+                    paint()
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Tab tidur: ${tabSleepLabel()}.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            buttons += b
+            rowLayout.addView(b)
+        }
+        sheet.addView(rowLayout)
+        paint()
     }
 
     private fun toggleAdBlock() {
@@ -2436,7 +2482,6 @@ class MainActivity : AppCompatActivity() {
         toggleRow("▶", "Autoplay video berikutnya", { ytAutoplayNext }) {
             toggleYtAutoplay()
         }
-        row("💤", "Tab tidur: ${tabSleepLabel()}") { showTabSleepSetting() }
         dialog.setContentView(sheet)
         dialog.setCanceledOnTouchOutside(true)
         dialog.window?.apply {
@@ -4624,6 +4669,8 @@ class MainActivity : AppCompatActivity() {
         head.addView(headTitles)
         head.addView(smallTileButton("✕", "Tutup panel izin") { closeApprovalPanel() })
         sheet.addView(head)
+        // Tab tidur ringkas di bagian atas panel, hemat tempat.
+        addTabSleepSetting(sheet)
 
         if (card != null) {
             if (card.cardName.isNotBlank()) {
