@@ -157,6 +157,11 @@ class MainActivity : AppCompatActivity() {
     // Tab yang baru kembali manual ke halaman awal sesi: back
     // berikutnya langsung dashboard, bukan entri hasil muat ulang.
     private var manualBackAtStartTabId: String? = null
+    // URL obrolan utama Muse per tab, untuk back hierarkis: dari
+    // halaman Muse mana pun sekali back langsung ke obrolan utama
+    // tab/card itu, back berikutnya dashboard. Tidak dicampur antar
+    // card/akun karena kuncinya id tab.
+    private val museMainUrlByTab = mutableMapOf<String, String>()
     private var browserFrame: FrameLayout? = null
     private var webContainer: FrameLayout? = null
     private var tabStrip: LinearLayout? = null
@@ -2216,6 +2221,16 @@ class MainActivity : AppCompatActivity() {
         navStackByTab[tab.id] =
             if (startUrl.isNullOrBlank()) mutableListOf()
             else mutableListOf(startUrl)
+        if (!startUrl.isNullOrBlank() && isMuseUrl(startUrl)) {
+            // Halaman awal root = obrolan utama. Dibuka langsung di
+            // obrolan sampingan/halaman lain: obrolan utama adalah
+            // root Muse akun itu, kecuali sudah pernah dipelajari.
+            if (isMuseRootUrl(startUrl) || museMainUrlByTab[tab.id] == null) {
+                museMainUrlByTab[tab.id] =
+                    if (isMuseRootUrl(startUrl)) startUrl
+                    else museRootUrl(startUrl)
+            }
+        }
         if (backLoadTabId == tab.id) {
             backLoadTabId = null
             backLoadUrl = null
@@ -2242,12 +2257,20 @@ class MainActivity : AppCompatActivity() {
             manualBackAtStartTabId = tab.id
             return
         }
+        if (isMuseUrl(url) && isMuseRootUrl(url)) {
+            museMainUrlByTab[tab.id] = url
+        }
         val stack = navStackByTab.getOrPut(tab.id) { mutableListOf() }
         when {
             stack.isEmpty() -> stack.add(url)
             stack.last() == url -> Unit
-            stack.size >= 2 && stack[stack.size - 2] == url ->
-                stack.removeAt(stack.size - 1)
+            // URL yang sudah ada di tumpukan: potong sampai titik itu,
+            // jangan catat siklus A-B-A-B sebagai navigasi maju baru.
+            stack.contains(url) -> {
+                while (stack.size > 1 && stack.last() != url) {
+                    stack.removeAt(stack.size - 1)
+                }
+            }
             else -> {
                 stack.add(url)
                 if (stack.size > 50) stack.removeAt(0)
@@ -2256,6 +2279,15 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun museRootUrl(url: String): String =
+        "https://" + hostOf(url).ifBlank { "muse.ai" } + "/"
+
+    private fun isMuseRootUrl(url: String): Boolean {
+        if (!isMuseUrl(url)) return false
+        val path = try { URI(url).path ?: "" } catch (_: Exception) { "" }
+        return path.isBlank() || path == "/"
     }
 
     private fun openBrowser(card: CardState, tab: TabState) {
@@ -4845,7 +4877,32 @@ class MainActivity : AppCompatActivity() {
                     0
                 }
                 val stack = if (tabId != null) navStackByTab[tabId] else null
+                val tab = currentTab()
+                val currentUrl = wv?.url?.takeIf { it.startsWith("http") }
+                    ?: tab?.url ?: ""
+                val museMain = if (tabId != null) museMainUrlByTab[tabId] else null
                 when {
+                    // Tab Muse: back hierarkis, bukan menelusuri semua
+                    // riwayat. Selain obrolan utama -> langsung obrolan
+                    // utama tab ini. Di obrolan utama -> dashboard.
+                    tabId != null && isMuseUrl(currentUrl) -> {
+                        val main = museMain ?: museRootUrl(currentUrl)
+                        if (currentUrl == main || isMuseRootUrl(currentUrl) ||
+                            manualBackAtStartTabId == tabId
+                        ) {
+                            manualBackAtStartTabId = null
+                            syncCurrentTab()
+                            showHome()
+                        } else if (wv != null) {
+                            navStackByTab[tabId] = mutableListOf(main)
+                            backLoadTabId = tabId
+                            backLoadUrl = main
+                            wv.loadUrl(main)
+                        } else {
+                            syncCurrentTab()
+                            showHome()
+                        }
+                    }
                     manualBackAtStartTabId == tabId &&
                         (stack == null || stack.size <= 1) -> {
                         manualBackAtStartTabId = null
