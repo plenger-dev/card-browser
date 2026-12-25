@@ -285,7 +285,7 @@ class MainActivity : AppCompatActivity() {
             .sortedBy { if (it.tabId == currentTabId) 0 else 1 }
         updateShieldVisibility()
         if (killedAny) {
-            if (ytStateChanged) updatePlaybackService() else updateMiniplayer()
+            if (ytStateChanged) updatePlaybackService()
             saveState()
         }
     }
@@ -303,10 +303,7 @@ class MainActivity : AppCompatActivity() {
     // ini. -1 = Tidak pernah (tab Muse tetap hidup, auto-approval
     // selalu siap). Bawaan 30 detik.
     private var tabSleepMs = 30000L
-    private var miniView: View? = null
-    private var miniSignature = ""
     private val ytMeta = mutableMapOf<String, Pair<String, String>>()
-    private val ytThumbCache = mutableMapOf<String, Bitmap>()
     private val playingYtTabs = mutableSetOf<String>()
     private val playingSpotifyTabs = mutableSetOf<String>()
     private var ytServiceRunning = false
@@ -1003,112 +1000,6 @@ class MainActivity : AppCompatActivity() {
         } else if (ytServiceRunning) {
             stopService(intent)
             ytServiceRunning = false
-        }
-        updateMiniplayer()
-    }
-
-    /** Miniplayer YouTube melayang di pojok bawah dalam aplikasi saat
-     *  video playing/paused tapi king sedang di tab lain/dashboard.
-     *  Isi thumbnail + judul + Pause/Play + X; ketuk balik ke tab YT.
-     *  Video hidupnya tetap di tab YT (audio tidak dobel). */
-    private fun updateMiniplayer() {
-        if (!::root.isInitialized) return
-        val ytTabId = playingYtTabs.firstOrNull()
-            ?: if (ytPausedByUser) lastYtTabId else null
-        val cardTab = ytTabId?.let { id ->
-            cards.firstNotNullOfOrNull { c ->
-                c.tabs.firstOrNull { it.id == id }?.let { c to it }
-            }
-        }
-        val show = cardTab != null && ytTabId != null &&
-            webViews.containsKey(ytTabId) && currentTabId != ytTabId
-        if (!show) {
-            miniView?.let { (it.parent as? ViewGroup)?.removeView(it) }
-            miniView = null; miniSignature = ""
-            return
-        }
-        val (card, tab) = cardTab!!
-        val playing = ytTabId != null && ytTabId in playingYtTabs && !ytPausedByUser
-        val videoId = Regex("[?&]v=([A-Za-z0-9_-]{6,})")
-            .find(webViews[ytTabId]?.url ?: tab.url)?.groupValues?.get(1)
-            ?: Regex("youtu\\.be/([A-Za-z0-9_-]{6,})")
-                .find(webViews[ytTabId]?.url ?: tab.url)?.groupValues?.get(1)
-        val thumb = videoId?.let { ytThumbCache[it] }
-        val signature = "$ytTabId|$playing|${tab.title}|${thumb != null}|$videoId"
-        if (miniView != null && miniView!!.parent === root &&
-            signature == miniSignature) return
-        miniSignature = signature
-        miniView?.let { (it.parent as? ViewGroup)?.removeView(it) }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.parseColor("#1C1C22"), Color.parseColor("#0A0A0A"))
-            ).apply {
-                cornerRadius = dpF(16f)
-                setStroke(dp(1), Color.parseColor("#46465A"))
-            }
-            elevation = dpF(8f)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            layoutParams = FrameLayout.LayoutParams(dp(272), dp(76)).apply {
-                gravity = Gravity.BOTTOM or Gravity.END
-                marginEnd = dp(12); bottomMargin = dp(14)
-            }
-            isClickable = true
-            setOnClickListener { openBrowser(card, tab) }
-        }
-        if (thumb != null) {
-            box.addView(ImageView(this).apply {
-                setImageBitmap(thumb)
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                layoutParams = LinearLayout.LayoutParams(dp(92), dp(60)).apply {
-                    marginEnd = dp(8)
-                }
-            })
-        }
-        box.addView(label(
-            tab.title.ifBlank { "YouTube" }, 12f, textMain, bold = true
-        ).apply {
-            maxLines = 3
-            layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-            )
-        })
-        box.addView(label(if (playing) "❚❚" else "▶", 16f, textMain, bold = true).apply {
-            gravity = Gravity.CENTER
-            contentDescription = if (playing) "Pause YouTube" else "Play YouTube"
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(44))
-            isClickable = true
-            setOnClickListener {
-                handlePlaybackControl(
-                    if (playing) PlaybackService.ACTION_PAUSE
-                    else PlaybackService.ACTION_PLAY
-                )
-            }
-        })
-        box.addView(label("✕", 16f, textMain, bold = true).apply {
-            gravity = Gravity.CENTER
-            contentDescription = "Stop miniplayer YouTube"
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(44))
-            isClickable = true
-            setOnClickListener { handlePlaybackControl(PlaybackService.ACTION_STOP) }
-        })
-        miniView = box
-        root.addView(box)
-        if (videoId != null && thumb == null) {
-            Thread {
-                try {
-                    val bmp = java.net.URL(
-                        "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
-                    ).openStream().use { BitmapFactory.decodeStream(it) }
-                    if (bmp != null) {
-                        ytThumbCache[videoId] = bmp
-                        runOnUiThread { miniSignature = ""; updateMiniplayer() }
-                    }
-                } catch (_: Exception) {
-                }
-            }.start()
         }
     }
 
@@ -1902,7 +1793,6 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(scroll)
         addGlobalApprovalOverlays()
-        updateMiniplayer()
         startApprovalPolling()
     }
 
@@ -2385,7 +2275,6 @@ class MainActivity : AppCompatActivity() {
         updateNavButtons()
         root.addView(frame)
         addGlobalApprovalOverlays()
-        updateMiniplayer()
         // Minta fokus sesudah frame benar-benar terpasang; overlay latar
         // tidak boleh mencuri fokus dari WebView aktif.
         frame.post { webViews[tab.id]?.requestFocus() }
