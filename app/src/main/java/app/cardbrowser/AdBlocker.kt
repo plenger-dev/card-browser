@@ -144,6 +144,14 @@ object AdBlocker {
                 path.contains("/api/stats/qoe") || path.contains("/get_midroll_") ||
                 path.contains("/ad_break") || path.contains("doubleclick"))
         ) return true
+        // Lisensi DRM/EME + playback Spotify tidak pernah diblokir,
+        // kalau tidak web player menampilkan "Playback dinonaktifkan".
+        if (isSpotifyHost(host) && (
+                path.contains("license") || path.contains("widevine") ||
+                    path.contains("/drm") || path.contains("playback") ||
+                    path.contains("keymaster") || path.contains("/token")
+                )
+        ) return false
         // Spotify web player: jalur iklan/tracking dikenal diblokir,
         // stream lagu (scdn/spotifycdn di atas) dilindungi. Iklan audio
         // akun gratis bisa datang dari stream yang sama dengan lagu,

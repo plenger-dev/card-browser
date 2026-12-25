@@ -2360,7 +2360,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyDesktopMode(wv: WebView, tab: TabState) {
         wv.settings.apply {
-            if (tab.desktopMode) {
+            // Spotify web player menolak browser mobile/WebView untuk
+            // playback terproteksi: tab Spotify selalu UA desktop.
+            if (tab.desktopMode || isSpotifyUrl(tab.url)) {
                 userAgentString =
                     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
                     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -2709,7 +2711,21 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onPermissionRequest(request: PermissionRequest?) {
-                request?.deny()
+                // DRM/EME (Widevine): izinkan HANYA protected media id
+                // untuk origin media sah (Spotify/YouTube). Kamera,
+                // mikrofon, MIDI dll tetap ditolak, tidak diam-diam.
+                val origin = request?.origin?.toString() ?: ""
+                val host = hostOf(origin)
+                val mediaOrigin = AdBlocker.isSpotifyHost(host) ||
+                    AdBlocker.isYouTubeHost(host)
+                val wanted = request?.resources?.filter {
+                    it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
+                }?.toTypedArray()
+                if (mediaOrigin && !wanted.isNullOrEmpty()) {
+                    request.grant(wanted)
+                } else {
+                    request?.deny()
+                }
             }
         }
         wv.setDownloadListener(DownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
@@ -2731,6 +2747,14 @@ class MainActivity : AppCompatActivity() {
         trackNavigation(tab, view, url)
         if (!url.isNullOrBlank() && !url.startsWith("data:")) {
             tab.url = url
+        }
+        // Masuk Spotify dari tab biasa: ganti UA desktop lalu muat
+        // ulang sekali agar web player tidak menolak playback.
+        if (view != null && isSpotifyUrl(url ?: "") &&
+            !(view.settings.userAgentString ?: "").contains("X11; Linux")
+        ) {
+            applyDesktopMode(view, tab)
+            view.reload()
         }
         if (!view?.title.isNullOrBlank()) tab.title = view!!.title!!
         saveState()
