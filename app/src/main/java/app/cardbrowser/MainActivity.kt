@@ -4492,6 +4492,14 @@ private class CardBgView(
         style = Paint.Style.STROKE
     }
 
+    // Background tidak boleh menentukan ukuran card. Tanpa ini, anak
+    // MATCH_PARENT di dalam FrameLayout WRAP_CONTENT di ScrollView
+    // (fillViewport) mengembang setinggi layar dan mendorong card lain
+    // ke bawah. Ukuran akhir tetap mengikuti wrapper saat onLayout.
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        setMeasuredDimension(0, 0)
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat()
