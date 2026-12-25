@@ -118,6 +118,7 @@ data class ApprovalCard(
     val hasAllowOnce: Boolean,
     val hasScopedAlways: Boolean,
     val hasDeny: Boolean,
+    val needsReview: Boolean = false,
     val cardId: String = "",
     val cardName: String = "",
     val tabId: String = ""
@@ -231,6 +232,7 @@ class MainActivity : AppCompatActivity() {
             if (tabId == currentTabId) continue
             if (tabId in playingYtTabs) continue
             if (tabId in playingSpotifyTabs) continue
+            if ((busyTabsUntil[tabId] ?: 0L) > now) continue
             val last = lastTabActiveAt[tabId]
             if (last == null) { lastTabActiveAt[tabId] = now; continue }
             if (tabSleepMs < 0L) continue
@@ -269,6 +271,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private var fileCallbackTabId: String? = null
+    // Tab yang sedang upload/kirim media: jangan dimatikan reaper
+    // sampai prosesnya selesai atau kedaluwarsa pengaman.
+    private val busyTabsUntil = mutableMapOf<String, Long>()
+    private val reviewAttempts = mutableMapOf<String, Int>()
     private var adBlockEnabled = true
     // Autoplay video berikutnya YouTube: bawaan mati, pratinjau feed
     // tidak disentuh. Pilihan king tersimpan.
@@ -360,6 +367,27 @@ class MainActivity : AppCompatActivity() {
     private val lastAvatarCheckAt = mutableMapOf<String, Long>()
 
     // Pemilih foto/video bawaan Android (seperti galeri), bukan file manager.
+    // Metode Takome: intent bawaan halaman (createIntent) menghormati
+    // accept/capture yang diminta situs, hasil dikembalikan apa adanya
+    // lewat parseResult/clipData dengan izin URI dari intent sistem.
+    private val takomeFileChooser = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != RESULT_OK) {
+            deliverFileChooser(emptyList())
+        } else {
+            val data = result.data
+            val clip = data?.clipData
+            val uris = if (clip != null && clip.itemCount > 0) {
+                List(clip.itemCount) { i -> clip.getItemAt(i).uri }
+            } else {
+                WebChromeClient.FileChooserParams
+                    .parseResult(result.resultCode, data)?.toList()
+                    ?: emptyList()
+            }
+            deliverFileChooser(uris)
+        }
+    }
     private val mediaPicker = registerForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(10)
     ) { uris -> deliverFileChooser(uris) }
@@ -1335,7 +1363,18 @@ class MainActivity : AppCompatActivity() {
     private fun deliverFileChooser(uris: List<Uri>) {
         val callback = fileCallback ?: return
         fileCallback = null
-        callback.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+        val tabId = fileCallbackTabId
+        fileCallbackTabId = null
+        if (uris.isNotEmpty() && tabId != null) {
+            // Jaga tab tetap hidup selama halaman menyiapkan/mengirim
+            // media; reaper tab tidur melewati tab sibuk ini.
+            busyTabsUntil[tabId] =
+                System.currentTimeMillis() + 10 * 60 * 1000L
+            lastTabActiveAt[tabId] = System.currentTimeMillis()
+        }
+        callback.onReceiveValue(
+            if (uris.isEmpty()) null else uris.toTypedArray()
+        )
     }
 
     private fun iconButton(
@@ -2754,6 +2793,9 @@ class MainActivity : AppCompatActivity() {
             loadWithOverviewMode = true
             useWideViewPort = true
             cacheMode = WebSettings.LOAD_DEFAULT
+            allowContentAccess = true
+            @Suppress("DEPRECATION")
+            allowFileAccess = true
         }
         applyDesktopMode(wv, tab)
         // Bridge unduhan blob:/data:. Tanpa token sesi aktif (dibuat hanya
@@ -2867,10 +2909,41 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 fileCallback?.onReceiveValue(null)
                 fileCallback = filePathCallback
-                // Tombol + di kolom ketikan: sheet lampiran modern
-                // (Kamera/Galeri/File), bukan dialog daftar lama.
-                showAttachmentSheet()
-                return true
+                fileCallbackTabId = tab.id
+                busyTabsUntil[tab.id] =
+                    System.currentTimeMillis() + 10 * 60 * 1000L
+                // Metode Takome yang terbukti: intent bawaan halaman
+                // menghormati accept/capture Muse; sheet/pemilih foto
+                // sendiri mengabaikannya dan upload bisa nyangkut di
+                // "menyiapkan upload media".
+                val allowMultiple = fileChooserParams?.mode ==
+                    FileChooserParams.MODE_OPEN_MULTIPLE
+                val primary = try {
+                    fileChooserParams?.createIntent()?.apply {
+                        if (allowMultiple) {
+                            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        }
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                } catch (_: Throwable) { null }
+                if (primary != null &&
+                    runCatching { takomeFileChooser.launch(primary) }.isSuccess
+                ) return true
+                val fallback = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    if (allowMultiple) {
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                if (runCatching { takomeFileChooser.launch(fallback) }.isSuccess) {
+                    return true
+                }
+                fileCallback = null
+                fileCallbackTabId = null
+                filePathCallback?.onReceiveValue(null)
+                return false
             }
 
             override fun onCreateWindow(
@@ -4219,11 +4292,15 @@ class MainActivity : AppCompatActivity() {
           return JSON.stringify(cards.map(function(card,i){
             var kinds=buttons(card).map(function(b){return classify(txt(b));});
             var t=txt(card);
+            var review=buttons(card).some(function(b){
+              return /tinjau|review|lihat detail|detail/.test(txt(b).toLowerCase());
+            });
             return {index:i,title:t.slice(0,220),
               checkout:isCheckout(t),
               once:kinds.indexOf('once')>=0,
               always:kinds.indexOf('always')>=0,
-              deny:kinds.indexOf('deny')>=0};
+              deny:kinds.indexOf('deny')>=0,
+              review:review||(kinds.indexOf('once')<0&&kinds.indexOf('always')<0)};
           }));
         })()
     """.trimIndent()
@@ -4440,6 +4517,17 @@ class MainActivity : AppCompatActivity() {
                 injectMuseKeepAlive(wv)
             }
             maybeDetectAvatar(card, tab, wv)
+            wv.evaluateJavascript(
+                "(function(){var t=(document.body?document.body.innerText:'')" +
+                ".toLowerCase();return /menyiapkan upload|mengunggah|" +
+                "uploading|sedang mengirim|sending/.test(t)?'busy':'ok';})()"
+            ) { r ->
+                if (r?.contains("busy") == true) {
+                    busyTabsUntil[tab.id] =
+                        System.currentTimeMillis() + 3 * 60 * 1000L
+                    lastTabActiveAt[tab.id] = System.currentTimeMillis()
+                }
+            }
             wv.evaluateJavascript(approvalScanScript()) { result ->
                 try {
                     if (result.isNullOrBlank() || result == "null") return@evaluateJavascript
@@ -4455,6 +4543,7 @@ class MainActivity : AppCompatActivity() {
                             hasAllowOnce = o.optBoolean("once"),
                             hasScopedAlways = o.optBoolean("always"),
                             hasDeny = o.optBoolean("deny"),
+                            needsReview = o.optBoolean("review"),
                             cardId = card.id,
                             cardName = card.name,
                             tabId = tab.id
@@ -4557,11 +4646,25 @@ class MainActivity : AppCompatActivity() {
             val kind = when {
                 !card.checkout && prefs.getBoolean("auto_always", false) && card.hasScopedAlways -> "always"
                 fallbackOnce && card.hasAllowOnce -> "once"
+                // Kartu masih terlipat (tombol Izinkan belum dirender
+                // sampai Tinjau dibuka/digulir): buka tinjaunya sendiri
+                // lalu pemindaian berikutnya menekan tombol aslinya.
+                // Pembayaran tetap manual, Tolak tidak pernah auto.
+                !card.checkout && card.needsReview &&
+                    (fallbackOnce || prefs.getBoolean("auto_always", false)) -> "review"
                 else -> continue
             }
             val key = card.tabId + "|" + kind + "|" + card.title
             val now = System.currentTimeMillis()
-            if (key == lastAutoApprovalKey && now - lastAutoApprovalAt < 5000) continue
+            if (kind != "review" && key == lastAutoApprovalKey &&
+                now - lastAutoApprovalAt < 5000) continue
+            if (kind == "review") {
+                val tries = (reviewAttempts[key] ?: 0) + 1
+                if (tries > 6) continue
+                reviewAttempts[key] = tries
+                if (key == lastAutoApprovalKey &&
+                    now - lastAutoApprovalAt < 1200) continue
+            }
             // Catat hanya bila klik benar-benar terkirim, supaya kegagalan
             // sesaat tidak mengunci percobaan berikutnya selama 15 detik.
             val dispatched = pressApprovalButton(card, kind) {
@@ -4856,7 +4959,7 @@ class MainActivity : AppCompatActivity() {
         if (now - lastApprovalClickAt < 800) return false
         val wv = webViews[card.tabId] ?: return false
         val safeKind = when (kind) {
-            "once", "always", "deny" -> kind
+            "once", "always", "deny", "review" -> kind
             else -> return false
         }
         lastApprovalClickAt = now
@@ -4874,7 +4977,27 @@ class MainActivity : AppCompatActivity() {
               var buttons=window.__cbApprovalButtons;
               var txt=window.__cbApprovalTxt;
               if(!classify||!buttons||!txt) return 'missing';
+              try { card.scrollIntoView({block:'center'}); } catch(e) {}
               var bs=buttons(card);
+              if('$safeKind'==='review'){
+                for(var r=0;r<bs.length;r++){
+                  if(/tinjau|review|lihat detail|detail/.test(txt(bs[r]).toLowerCase())){
+                    bs[r].click();
+                    return 'clicked';
+                  }
+                }
+                // Tidak ada tombol Tinjau: gulir wadah chat ke bawah
+                // supaya daftar virtual merender kartu+tombolnya.
+                var el=card;
+                while(el && el!==document.body){
+                  if(el.scrollHeight>el.clientHeight+40){
+                    el.scrollTop=el.scrollHeight;
+                  }
+                  el=el.parentElement;
+                }
+                try { window.scrollTo(0, document.body.scrollHeight); } catch(e) {}
+                return 'clicked';
+              }
               for(var i=0;i<bs.length;i++){
                 if(classify(txt(bs[i]))==='$safeKind'){
                   if(bs[i].disabled) return 'missing';

@@ -134,6 +134,16 @@ object AdBlocker {
         // Konten video/thumbnail tidak pernah diblokir.
         if (protectedSuffixes.any { host == it || host.endsWith(".$it") }) return false
 
+        // Jalur Muse/Meta (upload media, kirim pesan, websocket API)
+        // tidak pernah diblokir: memotongnya membuat upload muter di
+        // "menyiapkan upload media" lalu pengiriman tidak dikonfirmasi.
+        if (host == "muse.ai" || host.endsWith(".muse.ai") ||
+            host == "meta.ai" || host.endsWith(".meta.ai") ||
+            host == "meta.com" || host.endsWith(".meta.com") ||
+            host.endsWith(".fbcdn.net") || host.endsWith(".fbsbx.com") ||
+            host == "graph.facebook.com"
+        ) return false
+
         // Jalur iklan/pelacakan di domain besar yang tidak bisa diblokir utuh.
         if ((host == "facebook.com" || host.endsWith(".facebook.com")) &&
             (path.startsWith("/tr") || path.startsWith("/tr/"))
