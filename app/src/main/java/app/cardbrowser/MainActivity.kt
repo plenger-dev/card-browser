@@ -227,6 +227,7 @@ class MainActivity : AppCompatActivity() {
         for ((tabId, wv) in webViews.toList()) {
             if (tabId == currentTabId) continue
             if (tabId in playingYtTabs) continue
+            if (tabId in playingSpotifyTabs) continue
             val last = lastTabActiveAt[tabId]
             if (last == null) { lastTabActiveAt[tabId] = now; continue }
             if (now - last < 30000L) continue
@@ -241,6 +242,7 @@ class MainActivity : AppCompatActivity() {
             killedAny = true
             webViews.remove(tabId)
             approvalsByTab.remove(tabId)
+            playingSpotifyTabs.remove(tabId)
             approvalInjectedAt.remove(tabId)
             lastAvatarCheckAt.remove(tabId)
             ytAdblockHandlers.remove(tabId)
@@ -272,6 +274,7 @@ class MainActivity : AppCompatActivity() {
     private val ytMeta = mutableMapOf<String, Pair<String, String>>()
     private val ytThumbCache = mutableMapOf<String, Bitmap>()
     private val playingYtTabs = mutableSetOf<String>()
+    private val playingSpotifyTabs = mutableSetOf<String>()
     private var ytServiceRunning = false
     // Pause dari notifikasi: service tetap hidup dengan tombol Play,
     // polling tidak boleh menyalakannya lagi sendiri.
@@ -288,7 +291,47 @@ class MainActivity : AppCompatActivity() {
     private val ytPoll = object : Runnable {
         override fun run() {
             pollYouTubePlayback()
+            pollSpotifyPlayback()
             ytHandler.postDelayed(this, 2000)
+        }
+    }
+
+    private fun isSpotifyUrl(url: String): Boolean =
+        AdBlocker.isSpotifyHost(hostOf(url))
+
+    /** Spotify: catat tab yang sedang playing (dikecualikan dari mati
+     *  30 detik seperti YouTube) + mute otomatis saat iklan terdeteksi
+     *  di player, volume dipulihkan sesudahnya. Skip tidak dipaksakan
+     *  agar lagu berikutnya tidak ikut terlewat. */
+    private fun pollSpotifyPlayback() {
+        val tabs = webViews.entries.filter { isSpotifyUrl(it.value.url ?: "") }
+        if (tabs.isEmpty()) { playingSpotifyTabs.clear(); return }
+        for ((tabId, wv) in tabs) {
+            wv.evaluateJavascript(
+                "(function(){try{" +
+                    "var ad=!!document.querySelector(" +
+                    "'[data-testid=\"context-item-info-ad-title\"],a[href*=\"/ad/\"]');" +
+                    "var media=[].slice.call(document.querySelectorAll('audio,video'));" +
+                    "var playing=media.some(function(m){return !m.paused&&!m.ended;});" +
+                    "if(!playing){var b=document.querySelector(" +
+                    "'[data-testid=\"control-button-playpause\"]');" +
+                    "var lbl=b?((b.getAttribute('aria-label')||'')+''):" +
+                    "'';playing=/pause|jeda/i.test(lbl);}" +
+                    "media.forEach(function(m){" +
+                    "if(ad){if(m.__cbPrevVol===undefined)m.__cbPrevVol=m.volume;" +
+                    "m.muted=true;}" +
+                    "else if(m.__cbPrevVol!==undefined){m.muted=false;" +
+                    "m.volume=m.__cbPrevVol;delete m.__cbPrevVol;}});" +
+                    "return playing?'playing':'paused';" +
+                    "}catch(e){return 'paused';}})()"
+            ) { result ->
+                if (result?.contains("playing") == true) {
+                    playingSpotifyTabs += tabId
+                    lastTabActiveAt[tabId] = System.currentTimeMillis()
+                } else {
+                    playingSpotifyTabs.remove(tabId)
+                }
+            }
         }
     }
     // Sesi unduhan blob:/data: yang sedang berjalan, dikunci token acak
@@ -3836,7 +3879,8 @@ class MainActivity : AppCompatActivity() {
                 // YouTube diparkir (tetap terlihat bagi halaman, alpha 0)
                 // supaya video/musiknya tidak pause saat pindah tab.
                 if (!isMuseUrl(wv.url ?: "") && !isMuseUrl(tab.url) &&
-                    !isYouTubeUrl(wv.url ?: tab.url)
+                    !isYouTubeUrl(wv.url ?: tab.url) &&
+                    !isSpotifyUrl(wv.url ?: tab.url)
                 ) continue
                 (wv.parent as? ViewGroup)?.removeView(wv)
                 wv.clearFocus()
@@ -4938,6 +4982,7 @@ class KeepAliveWebView(context: Context) : WebView(context) {
             ""
         }
         return AdBlocker.isYouTubeHost(host) ||
+            AdBlocker.isSpotifyHost(host) ||
             host == "muse.ai" || host.endsWith(".muse.ai") ||
             host == "agent.meta.ai" || host.endsWith(".agent.meta.ai")
     }

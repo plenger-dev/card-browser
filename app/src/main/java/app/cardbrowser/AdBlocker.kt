@@ -17,7 +17,10 @@ object AdBlocker {
         "googlevideo.com",
         "ytimg.com",
         "ggpht.com",
-        "googleusercontent.com"
+        "googleusercontent.com",
+        // Stream lagu + sampul Spotify tidak pernah diblokir.
+        "scdn.co",
+        "spotifycdn.com"
     )
 
     private val blockedSuffixes = listOf(
@@ -109,6 +112,11 @@ object AdBlocker {
     // Label subdomain yang hampir selalu iklan: ads.*, ad.*, adservice.*
     private val blockedLabels = setOf("ads", "ad", "adservice", "adserver", "banner", "banners")
 
+    fun isSpotifyHost(host: String): Boolean {
+        val h = host.lowercase()
+        return h == "spotify.com" || h.endsWith(".spotify.com")
+    }
+
     fun isYouTubeHost(host: String): Boolean {
         val h = host.lowercase()
         return h == "youtu.be" || h.endsWith(".youtu.be") ||
@@ -135,6 +143,21 @@ object AdBlocker {
                 path.contains("/api/stats/atr") || path.contains("/ptracking") ||
                 path.contains("/api/stats/qoe") || path.contains("/get_midroll_") ||
                 path.contains("/ad_break") || path.contains("doubleclick"))
+        ) return true
+        // Spotify web player: jalur iklan/tracking dikenal diblokir,
+        // stream lagu (scdn/spotifycdn di atas) dilindungi. Iklan audio
+        // akun gratis bisa datang dari stream yang sama dengan lagu,
+        // jadi ini memangkas iklan, bukan jaminan bebas iklan 100%.
+        if (isSpotifyHost(host) && (
+                host.startsWith("ads-") || host.startsWith("ads.") ||
+                    host.startsWith("adeventtracker.") ||
+                    host.startsWith("heads-ads.") ||
+                    host.startsWith("adx.") ||
+                    path.contains("/ads/") || path.contains("/ad-logic") ||
+                    path.contains("/gabo-receiver") ||
+                    path.contains("/ad-event") ||
+                    path.contains("/ads-tracking")
+                )
         ) return true
         if ((host == "google.com" || host.endsWith(".google.com")) &&
             (path.startsWith("/pagead/") || path.startsWith("/ads/") ||
