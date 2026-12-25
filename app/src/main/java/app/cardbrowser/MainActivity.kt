@@ -176,6 +176,26 @@ class MainActivity : AppCompatActivity() {
     private var lastApprovalClickAt = 0L
     private var lastAutoApprovalKey = ""
     private var lastAutoApprovalAt = 0L
+    // Kartu yang sudah berhasil diizinkan: jangan dipindai/diklik lagi
+    // walau overlay Tinjauannya masih terbuka sesudah tugas selesai
+    // (loop itu bikin aplikasi berat/terasa crash, laporan king
+    // 2026-12-25). Kunci stabil per tab+isi kartu, kedaluwarsa 10 menit
+    // supaya kartu baru yang isinya sama persis tetap ditangani.
+    private val doneApprovals = mutableMapOf<String, Long>()
+    private val reviewAttemptAt = mutableMapOf<String, Long>()
+    private val autoClickAttempts = mutableMapOf<String, Int>()
+    private fun approvalCardKey(tabId: String, title: String): String {
+        val norm = title.lowercase()
+            .replace(Regex("[0-9]+"), "#")
+            .replace(Regex("\\s+"), " ")
+            .trim().take(140)
+        return tabId + "|" + norm
+    }
+    private fun pruneDoneApprovals(now: Long) {
+        doneApprovals.entries.removeAll { now - it.value > 10 * 60 * 1000L }
+        reviewAttemptAt.entries.removeAll { now - it.value > 10 * 60 * 1000L }
+        if (autoClickAttempts.size > 60) autoClickAttempts.clear()
+    }
     private val approvalHandler = Handler(Looper.getMainLooper())
     // Polling adaptif hemat baterai/panas: cepat (1,5 dtk) hanya sesaat
     // sesudah navigasi, saat kartu terdeteksi, atau sesudah klik otomatis;
@@ -189,8 +209,7 @@ class MainActivity : AppCompatActivity() {
         val now = System.currentTimeMillis()
         return when {
             !appInForeground -> 20000L
-            pendingApprovals.isNotEmpty() || now < approvalFastUntil ||
-                now - lastAutoApprovalAt < 30000L -> 1500L
+            pendingApprovals.isNotEmpty() || now < approvalFastUntil -> 1500L
             else -> 6000L
         }
     }
@@ -4264,8 +4283,12 @@ class MainActivity : AppCompatActivity() {
               /(total|rp\s?[0-9]|\$\s?[0-9]|€\s?[0-9]|£\s?[0-9])/.test(x);
           }
           function findCards(){
+            function completed(card){
+              var t=txt(card).toLowerCase();
+              return /(telah disetujui|sudah disetujui|disetujui sekali|permintaan dikonfirmasi|telah dikonfirmasi|tidak dikonfirmasi|approved|request confirmed)/.test(t);
+            }
             var cards=deepAll(document,'[data-testid="hatch-inline-approval-card"]')
-              .filter(shown);
+              .filter(shown).filter(function(c){return !completed(c);});
             if(!cards.length){
               var all=deepAll(document,'div,section,article,li,form,[role="dialog"],[role="alertdialog"]')
                 .filter(shown);
@@ -4300,7 +4323,11 @@ class MainActivity : AppCompatActivity() {
               once:kinds.indexOf('once')>=0,
               always:kinds.indexOf('always')>=0,
               deny:kinds.indexOf('deny')>=0,
-              review:review||(kinds.indexOf('once')<0&&kinds.indexOf('always')<0)};
+              // Tinjau hanya bila tombol Tinjau benar-benar ada.
+              // Dulu kartu tanpa tombol (mis. sisa overlay sesudah
+              // diizinkan) ikut dianggap perlu Tinjau, jadi pemindai
+              // terus membuka/menggulir kartu yang sudah selesai.
+              review:review && kinds.indexOf('once')<0 && kinds.indexOf('always')<0};
           }));
         })()
     """.trimIndent()
@@ -4549,10 +4576,16 @@ class MainActivity : AppCompatActivity() {
                             tabId = tab.id
                         )
                     }
-                    approvalsByTab[tab.id] = found
-                    if (found.isNotEmpty()) {
-                        approvalFastUntil =
-                            System.currentTimeMillis() + 30000L
+                    val nowPoll = System.currentTimeMillis()
+                    pruneDoneApprovals(nowPoll)
+                    val actionable = found.filter {
+                        approvalCardKey(it.tabId, it.title) !in doneApprovals
+                    }
+                    approvalsByTab[tab.id] = actionable
+                    if (actionable.isNotEmpty()) {
+                        // Cepat hanya selama kartu belum selesai;
+                        // jangan perpanjang terus oleh kartu selesai.
+                        approvalFastUntil = nowPoll + 15000L
                     }
                     // Kartu dari tab yang sedang dibuka didahulukan.
                     pendingApprovals = approvalsByTab.values.flatten()
@@ -4632,7 +4665,11 @@ class MainActivity : AppCompatActivity() {
         val prefs = autoPrefs()
         val until = prefs.getLong("auto_until", 0L)
         if (System.currentTimeMillis() > until) return
+        val nowStart = System.currentTimeMillis()
+        pruneDoneApprovals(nowStart)
         for (card in pendingApprovals) {
+            val cardKey = approvalCardKey(card.tabId, card.title)
+            if (cardKey in doneApprovals) continue
             if (card.checkout && !prefs.getBoolean("auto_checkout", false)) continue
             // Selalu izinkan dicari dulu. Bila kartu tidak punya
             // tombol selalu, setujui sekali jadi cadangan: nyala
@@ -4654,16 +4691,21 @@ class MainActivity : AppCompatActivity() {
                     (fallbackOnce || prefs.getBoolean("auto_always", false)) -> "review"
                 else -> continue
             }
-            val key = card.tabId + "|" + kind + "|" + card.title
+            val key = cardKey
             val now = System.currentTimeMillis()
-            if (kind != "review" && key == lastAutoApprovalKey &&
-                now - lastAutoApprovalAt < 5000) continue
             if (kind == "review") {
-                val tries = (reviewAttempts[key] ?: 0) + 1
-                if (tries > 6) continue
-                reviewAttempts[key] = tries
+                // Buka Tinjau+scroll maks 3x per kartu, jeda 3 dtk,
+                // tidak loop menggulir kartu yang sama.
+                val tries = reviewAttempts[key] ?: 0
+                if (tries >= 3) continue
+                if (now - (reviewAttemptAt[key] ?: 0L) < 3000L) continue
+            } else {
+                // Klik Izinkan maks 3x per kartu (bila klik pertama
+                // gagal terkirim), jeda 5 dtk antar percobaan.
+                val tries = autoClickAttempts[key] ?: 0
+                if (tries >= 3) continue
                 if (key == lastAutoApprovalKey &&
-                    now - lastAutoApprovalAt < 1200) continue
+                    now - lastAutoApprovalAt < 5000) continue
             }
             // Catat hanya bila klik benar-benar terkirim, supaya kegagalan
             // sesaat tidak mengunci percobaan berikutnya selama 15 detik.
@@ -4673,6 +4715,13 @@ class MainActivity : AppCompatActivity() {
             if (dispatched) {
                 lastAutoApprovalKey = key
                 lastAutoApprovalAt = now
+                if (kind == "review") {
+                    reviewAttempts[key] = (reviewAttempts[key] ?: 0) + 1
+                    reviewAttemptAt[key] = now
+                } else {
+                    autoClickAttempts[key] =
+                        (autoClickAttempts[key] ?: 0) + 1
+                }
                 return
             }
         }
@@ -4974,6 +5023,15 @@ class MainActivity : AppCompatActivity() {
               var card=cards[$index];
               if(!card) return 'missing';
               var classify=window.__cbApprovalClassify;
+              function deepAllSafe(){
+                var out=[];
+                try {
+                  var ds=document.querySelectorAll(
+                    '[role="dialog"],[role="alertdialog"]');
+                  for(var q=0;q<ds.length;q++) out.push(ds[q]);
+                } catch(e) {}
+                return out;
+              }
               var buttons=window.__cbApprovalButtons;
               var txt=window.__cbApprovalTxt;
               if(!classify||!buttons||!txt) return 'missing';
@@ -5019,6 +5077,33 @@ class MainActivity : AppCompatActivity() {
                     } catch(e) {}
                   }
                   bs[i].click();
+                  // Tutup sendiri overlay Tinjauan sesudah pilihan
+                  // terkirim, supaya pemindai tidak terus mencari
+                  // tombol di kartu yang sudah selesai. Hanya tutup
+                  // bila overlay tidak lagi punya tombol izinkan
+                  // (kartu baru berikutnya tidak ikut tertutup).
+                  setTimeout(function(){
+                    try {
+                      var dialogs=deepAllSafe();
+                      for(var d=0;d<dialogs.length;d++){
+                        var db=buttons(dialogs[d]);
+                        var hasAllow=db.some(function(b){
+                          var k=classify(txt(b));
+                          return k==='once'||k==='always';
+                        });
+                        if(hasAllow) continue;
+                        for(var c=0;c<db.length;c++){
+                          var label=txt(db[c]).toLowerCase();
+                          if(/^(tutup|close|×|✕|x)$/.test(label) ||
+                             /tutup|close/.test(label)){
+                            db[c].click(); return;
+                          }
+                        }
+                      }
+                      document.dispatchEvent(new KeyboardEvent('keydown',
+                        {key:'Escape',code:'Escape',bubbles:true}));
+                    } catch(e) {}
+                  }, 800);
                   return 'clicked';
                 }
               }
@@ -5027,6 +5112,25 @@ class MainActivity : AppCompatActivity() {
         """.trimIndent()
         wv.evaluateJavascript(script) { result ->
             if (result?.contains("clicked") == true) {
+                if (safeKind == "once" || safeKind == "always" ||
+                    safeKind == "deny") {
+                    // Tandai selesai + buang dari daftar menunggu +
+                    // redakan polling cepat: kartu ini tidak dipindai
+                    // lagi, kartu baru berikutnya tetap ditangani.
+                    val doneKey = approvalCardKey(card.tabId, card.title)
+                    doneApprovals[doneKey] = System.currentTimeMillis()
+                    reviewAttempts.remove(doneKey)
+                    reviewAttemptAt.remove(doneKey)
+                    approvalsByTab[card.tabId] =
+                        (approvalsByTab[card.tabId] ?: emptyList()).filter {
+                            approvalCardKey(it.tabId, it.title) != doneKey
+                        }
+                    pendingApprovals = approvalsByTab.values.flatten()
+                        .sortedBy { if (it.tabId == currentTabId) 0 else 1 }
+                    approvalFastUntil =
+                        System.currentTimeMillis() + 4000L
+                    updateShieldVisibility()
+                }
                 onClicked?.invoke()
                 Toast.makeText(
                     this,
@@ -5035,15 +5139,20 @@ class MainActivity : AppCompatActivity() {
                     Toast.LENGTH_SHORT
                 ).show()
             } else {
-                // Kartu sudah berubah: pindai ulang supaya daftar terbaru.
-                lastAutoApprovalKey = ""
+                // Kartu sudah berubah: pindai ulang supaya daftar
+                // terbaru. Kunci dedupe TIDAK dihapus, supaya
+                // kegagalan tidak memicu loop klik/scroll berulang;
+                // percobaan berikutnya dibatasi jeda+batas di
+                // maybeAutoApprove.
                 Toast.makeText(
                     this,
                     "Kartunya sudah berubah. Memindai ulang semua akun…",
                     Toast.LENGTH_LONG
                 ).show()
             }
-            approvalHandler.postDelayed({ pollApprovalCards() }, 900)
+            // Verifikasi sekali sesudah klik, lalu polling kembali
+            // hemat (6 dtk) bila tidak ada kartu baru.
+            approvalHandler.postDelayed({ pollApprovalCards() }, 2500)
         }
         return true
     }
