@@ -103,7 +103,6 @@ data class CardState(
     var avatarSource: String = "",
     var avatarManual: Boolean = false,
     var bgPath: String = "",
-    var bgOrigPath: String = "",
     var bgOverlay: Boolean = false
 ) {
     init {
@@ -170,7 +169,6 @@ class MainActivity : AppCompatActivity() {
     private var shieldButton: View? = null
     private var shieldBadge: TextView? = null
     private var approvalPanel: View? = null
-    private var bgEditorPanel: View? = null
     private var pendingApprovals: List<ApprovalCard> = emptyList()
     private val approvalsByTab = mutableMapOf<String, List<ApprovalCard>>()
     private var hiddenWebHolder: FrameLayout? = null
@@ -222,7 +220,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun reapInactiveTabs() {
         // Tunda bila ada panel/editor terbuka atau unduhan blob berjalan.
-        if (cookiePanel != null || bgEditorPanel != null ||
+        if (cookiePanel != null ||
             approvalPanel != null || blobDownloads.isNotEmpty()
         ) return
         val now = System.currentTimeMillis()
@@ -451,18 +449,61 @@ class MainActivity : AppCompatActivity() {
         val cardId = pendingBgCardId ?: prefs.getString("pending_bg_card", null)
         pendingBgCardId = null
         prefs.edit().remove("pending_bg_card").apply()
-        if (uri != null && cardId != null) {
-            val card = cards.firstOrNull { it.id == cardId }
-            if (card != null) {
-                val bmp = decodePickedImage(uri, 1280)
-                if (bmp != null) {
-                    // Jangan langsung pasang: king atur posisi/crop dulu.
-                    showBgEditor(card, bmp)
-                } else {
-                    Toast.makeText(this, "Gambar background gagal dibaca.", Toast.LENGTH_SHORT).show()
+        if (uri == null || cardId == null) return
+        val card = cards.firstOrNull { it.id == cardId } ?: return
+        installBgDirect(card, uri)
+    }
+
+    /** Ganti background langsung pasang (editor crop dihilangkan atas
+     *  keputusan king karena FC berulang). Decode + simpan di thread
+     *  latar, gambar maks 1080, kegagalan apa pun jadi toast. */
+    private fun installBgDirect(card: CardState, uri: Uri) {
+        Toast.makeText(this, "Memasang background ${card.name}\u2026", Toast.LENGTH_SHORT).show()
+        Thread {
+            var installed: Bitmap? = null
+            var ok = false
+            try {
+                val bmp = decodePickedImage(uri, 1080)
+                if (bmp != null && bmp.width > 0 && bmp.height > 0) {
+                    val scaled = if (bmp.width > 1080) {
+                        Bitmap.createScaledBitmap(
+                            bmp, 1080,
+                            (bmp.height * 1080f / bmp.width).toInt().coerceAtLeast(1), true
+                        )
+                    } else bmp
+                    val temp = writeBitmapJpegTemp(bgFile(card), scaled, 88)
+                    if (temp != null) ok = commitTempFile(temp, bgFile(card))
+                    if (ok) installed = scaled
+                }
+            } catch (_: Throwable) {
+                ok = false
+            }
+            runOnUiThread {
+                try {
+                    if (ok && installed != null) {
+                        card.bgPath = bgFile(card).absolutePath
+                        bgBitmaps[card.id] = installed
+                        saveState(durable = true)
+                        Toast.makeText(
+                            this, "Background ${card.name} diganti.", Toast.LENGTH_SHORT
+                        ).show()
+                        refreshCurrentUi()
+                    } else {
+                        Toast.makeText(
+                            this, "Background gagal disimpan, coba lagi.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                } catch (_: Throwable) {
+                    try {
+                        Toast.makeText(
+                            this, "Background gagal disimpan, coba lagi.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } catch (_: Throwable) {}
                 }
             }
-        }
+        }.start()
     }
 
     private fun launchBgPicker(card: CardState) {
@@ -969,7 +1010,6 @@ class MainActivity : AppCompatActivity() {
                     avatarSource = o.optString("avatarSource", ""),
                     avatarManual = o.optBoolean("avatarManual", false),
                     bgPath = o.optString("bgPath", ""),
-                    bgOrigPath = o.optString("bgOrigPath", ""),
                     bgOverlay = o.optBoolean("bgOverlay", false)
                 )
             }
@@ -988,11 +1028,6 @@ class MainActivity : AppCompatActivity() {
             val bgFallback = File(filesDir, "cardbg_${card.id}.jpg")
             if (card.bgPath.isBlank() && bgFallback.isFile) {
                 card.bgPath = bgFallback.absolutePath
-                recoveredAvatar = true
-            }
-            val bgOrigFallback = File(filesDir, "cardbgorig_${card.id}.jpg")
-            if (card.bgOrigPath.isBlank() && bgOrigFallback.isFile) {
-                card.bgOrigPath = bgOrigFallback.absolutePath
                 recoveredAvatar = true
             }
         }
@@ -1023,7 +1058,6 @@ class MainActivity : AppCompatActivity() {
                     .put("avatarSource", card.avatarSource)
                     .put("avatarManual", card.avatarManual)
                     .put("bgPath", card.bgPath)
-                    .put("bgOrigPath", card.bgOrigPath)
                     .put("bgOverlay", card.bgOverlay)
                     .put("tabs", tabsArr)
             )
@@ -1135,17 +1169,6 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
-    private fun bgOrigFile(card: CardState): File =
-        File(filesDir, "cardbgorig_${card.id}.jpg")
-
-    /** Rasio lebar:tinggi card dashboard di layar ini, untuk bingkai crop. */
-    private fun cardRatio(): Float {
-        val widthDp = resources.displayMetrics.widthPixels /
-            resources.displayMetrics.density
-        // Tinggi card ringkas +-143dp (header+ sesi + deretan tab).
-        return ((widthDp - 28f) / 143f).coerceIn(1.8f, 3.2f)
-    }
-
     /** Tulis JPEG ke file temp + verifikasi bounds saja (hemat memori:
      *  tidak decode bitmap penuh). Null bila gagal apa pun. */
     private fun writeBitmapJpegTemp(target: File, bmp: Bitmap, quality: Int): File? {
@@ -1196,206 +1219,14 @@ class MainActivity : AppCompatActivity() {
         return commitTempFile(temp, target)
     }
 
-    /** Layar atur posisi background: geser + cubit zoom di dalam
-     *  bingkai serasio card, pratinjau nama/sesi/ikon tab di posisi
-     *  sebenarnya. Simpan = hasil crop persis isi bingkai + gambar
-     *  asli utuh untuk diatur ulang nanti. */
-    private fun showBgEditor(card: CardState, source: Bitmap) {
-        closeBgEditor()
-        val index = cards.indexOf(card).coerceAtLeast(0)
-        val editor = BgCropView(
-            this, source, cardRatio(), card.name,
-            "Sesi ${('A' + index)} · ${card.tabs.size} tab · beda login dari card lain",
-            card.tabs.map { shortTitle(it) } + "Tab baru",
-            avatarBitmap(card)
-        )
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(bg)
-            setPadding(dp(16), dp(18), dp(16), dp(16))
-            isClickable = true
-        }
-        panel.addView(label("Atur posisi background ${card.name}", 18f, textMain, bold = true))
-        panel.addView(label(
-            "Geser gambarnya, cubit untuk zoom. Yang di dalam bingkai " +
-                "itu persis hasil di card, termasuk posisi nama dan ikon tab.",
-            12f, textMuted
-        ).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(6) }
-        })
-        panel.addView(editor.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-            ).apply { topMargin = dp(10) }
-        })
-        val buttons = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(12) }
-        }
-        buttons.addView(label("Batal", 15f, textMain, bold = true).apply {
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                cornerRadius = dpF(14f); setColor(surfaceRaised)
-                setStroke(dp(1), border)
-            }
-            layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f)
-                .apply { marginEnd = dp(10) }
-            isClickable = true
-            setOnClickListener { closeBgEditor() }
-        })
-        lateinit var cancelBtn: View
-        lateinit var installBtn: android.widget.TextView
-        cancelBtn = buttons.getChildAt(0)
-        installBtn = label("Pasang background", 15f, accentDark, bold = true).apply {
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                cornerRadius = dpF(14f); setColor(Color.WHITE)
-            }
-            layoutParams = LinearLayout.LayoutParams(0, dp(50), 1.4f)
-            isClickable = true
-            setOnClickListener {
-                // Anti-FC: kegagalan apa pun (termasuk OutOfMemoryError)
-                // jadi toast, editor tetap terbuka, aplikasi tidak jatuh.
-                try {
-                    val crop = editor.cropBitmap()
-                    if (crop == null) {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "Background gagal disimpan, coba lagi.",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                        return@setOnClickListener
-                    }
-                    isEnabled = false
-                    cancelBtn.isEnabled = false
-                    text = "Menyimpan\u2026"
-                    // Tulis file di thread latar agar UI tidak macet.
-                    Thread {
-                        var origOk = false
-                        var cropOk = false
-                        try {
-                            // Siapkan kedua temp dulu; background lama
-                            // baru diganti setelah temp crop terbukti utuh.
-                            val cropTemp = writeBitmapJpegTemp(bgFile(card), crop, 88)
-                            val origTemp = writeBitmapJpegTemp(bgOrigFile(card), source, 88)
-                            if (cropTemp != null) {
-                                cropOk = commitTempFile(cropTemp, bgFile(card))
-                            }
-                            if (cropOk && origTemp != null) {
-                                origOk = commitTempFile(origTemp, bgOrigFile(card))
-                            } else {
-                                try { origTemp?.delete() } catch (_: Throwable) {}
-                            }
-                        } catch (_: Throwable) {
-                            cropOk = false
-                        }
-                        runOnUiThread {
-                            try {
-                                if (cropOk) {
-                                    card.bgPath = bgFile(card).absolutePath
-                                    if (origOk) card.bgOrigPath =
-                                        bgOrigFile(card).absolutePath
-                                    bgBitmaps[card.id] = crop
-                                    saveState(durable = true)
-                                    closeBgEditor()
-                                    Toast.makeText(
-                                        this@MainActivity,
-                                        "Background ${card.name} dipasang.",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                    refreshCurrentUi()
-                                } else {
-                                    try { crop.recycle() } catch (_: Throwable) {}
-                                    isEnabled = true
-                                    cancelBtn.isEnabled = true
-                                    text = "Pasang background"
-                                    Toast.makeText(
-                                        this@MainActivity,
-                                        "Background gagal disimpan, coba lagi.",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                            } catch (_: Throwable) {
-                                isEnabled = true
-                                cancelBtn.isEnabled = true
-                                text = "Pasang background"
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "Background gagal disimpan, coba lagi.",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                            }
-                        }
-                    }.start()
-                } catch (_: Throwable) {
-                    isEnabled = true
-                    cancelBtn.isEnabled = true
-                    text = "Pasang background"
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Background gagal disimpan, coba lagi.",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            }
-        }
-        buttons.addView(installBtn)
-        panel.addView(buttons)
-        bgEditorPanel = panel
-        root.addView(panel, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        ))
-    }
-
-    private fun closeBgEditor() {
-        bgEditorPanel?.let { (it.parent as? ViewGroup)?.removeView(it) }
-        bgEditorPanel = null
-    }
-
-    /** Atur ulang posisi dari gambar asli yang tersimpan; background
-     *  lama (belum ada gambar asli) memakai gambar tersimpan apa adanya. */
-    private fun editBgPosition(card: CardState) {
-        val orig = bgOrigFile(card)
-        val bmp = (if (orig.isFile) {
-            try { BitmapFactory.decodeFile(orig.absolutePath) }
-            catch (_: Exception) { null }
-        } else null) ?: bgBitmap(card)
-        if (bmp == null) {
-            Toast.makeText(
-                this, "Background ${card.name} tidak ditemukan.",
-                Toast.LENGTH_SHORT
-            ).show()
-            return
-        }
-        if (!orig.isFile) {
-            Toast.makeText(
-                this,
-                "Gambar asli belum tersimpan; atur dari gambar yang ada, " +
-                    "atau Ganti background sekali untuk gambar utuh.",
-                Toast.LENGTH_LONG
-            ).show()
-        }
-        showBgEditor(card, bmp)
-    }
-
     private fun deleteBgFiles(card: CardState) {
         if (card.bgPath.isNotBlank()) {
-            try { File(card.bgPath).delete() } catch (_: Exception) {}
+            try { File(card.bgPath).delete() } catch (_: Throwable) {}
         }
-        if (card.bgOrigPath.isNotBlank()) {
-            try { File(card.bgOrigPath).delete() } catch (_: Exception) {}
-        }
-        try { bgFile(card).delete() } catch (_: Exception) {}
-        try { bgOrigFile(card).delete() } catch (_: Exception) {}
+        try { bgFile(card).delete() } catch (_: Throwable) {}
+        // Bersihkan file gambar asli sisa editor lama, bila ada.
+        try { File(filesDir, "cardbgorig_${card.id}.jpg").delete() } catch (_: Throwable) {}
         card.bgPath = ""
-        card.bgOrigPath = ""
         bgBitmaps.remove(card.id)
     }
 
@@ -1654,7 +1485,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (bmp != null) return bmp
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         // Jalur 2: ImageDecoder (format yang BitmapFactory gagal baca,
         // misalnya sebagian WebP/HEIC dari galeri).
@@ -1676,7 +1507,7 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
         return null
@@ -2036,7 +1867,6 @@ class MainActivity : AppCompatActivity() {
             "Overlay gradient + pixel: " + if (card.bgOverlay) "nyala" else "mati"
         )
         if (card.bgPath.isNotBlank()) {
-            options += "Atur posisi background"
             options += "Hapus background ${card.name}"
         }
         options += "Edit nama card"
@@ -2046,7 +1876,6 @@ class MainActivity : AppCompatActivity() {
             .setItems(options.toTypedArray()) { _, which ->
                 when (options[which]) {
                     "Ganti background ${card.name}" -> launchBgPicker(card)
-                    "Atur posisi background" -> editBgPosition(card)
                     "Hapus background ${card.name}" -> {
                         deleteBgFiles(card)
                         saveState(durable = true)
@@ -2091,7 +1920,6 @@ class MainActivity : AppCompatActivity() {
                 refreshCurrentUi()
             }
             if (card.bgPath.isNotBlank()) {
-                row("Atur posisi background") { editBgPosition(card) }
                 row("Hapus background") {
                     deleteBgFiles(card)
                     saveState(durable = true)
@@ -4864,7 +4692,6 @@ class MainActivity : AppCompatActivity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
-            bgEditorPanel != null -> closeBgEditor()
             approvalPanel != null -> closeApprovalPanel()
             cookiePanel != null -> closeCookiePanel()
             currentCardId != null -> {
@@ -5247,320 +5074,5 @@ private class CardFrameView(
             RectF(dp(0.5f), dp(0.5f), w - dp(0.5f), h - dp(0.5f)),
             radius, radius, stroke
         )
-    }
-}
-
-/** Editor posisi background card: gambar penuh bisa digeser dan
- *  dicubit zoom, bingkai crop serasio card dashboard, area luar
- *  digelapkan, pratinjau nama/sesi/ikon tab di posisi sebenarnya.
- *  Gambar selalu menutup bingkai penuh, tidak ada celah kosong. */
-private class BgCropView(
-    context: Context,
-    private val source: Bitmap,
-    private val ratio: Float,
-    private val cardName: String,
-    private val sessionLine: String,
-    private val tabLabels: List<String>,
-    private val avatar: Bitmap?
-) : View(context) {
-    private val density = resources.displayMetrics.density
-    private fun dp(v: Float) = v * density
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val cachedClipPath = Path()
-    private var cachedClipFrame: RectF? = null
-    private var cachedShadeH: LinearGradient? = null
-    private var cachedShadeV: LinearGradient? = null
-    private val cachedStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.WHITE
-    }
-    private val frame = RectF()
-    private var scale = 1f
-    private var minScale = 1f
-    private var offsetX = 0f
-    private var offsetY = 0f
-    private var lastX = 0f
-    private var lastY = 0f
-    private var lastPinchDist = 0f
-    private var lastPinchMidX = 0f
-    private var lastPinchMidY = 0f
-    private var initialized = false
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        if (w <= 0 || h <= 0) return
-        val frameW = w - dp(8f)
-        val frameH = frameW / ratio
-        val left = (w - frameW) / 2f
-        val top = ((h - frameH) / 2f).coerceAtLeast(dp(4f))
-        frame.set(left, top, left + frameW, top + frameH)
-        minScale = maxOf(frame.width() / source.width, frame.height() / source.height)
-        if (!initialized) {
-            scale = minScale
-            initialized = true
-        }
-        if (scale < minScale) scale = minScale
-        if (offsetX == 0f && offsetY == 0f) {
-            offsetX = frame.centerX() - source.width * scale / 2f
-            offsetY = frame.centerY() - source.height * scale / 2f
-        }
-        clampOffset()
-    }
-
-    private fun clampOffset() {
-        val dw = source.width * scale
-        val dh = source.height * scale
-        offsetX = offsetX.coerceIn(frame.right - dw, frame.left)
-        offsetY = offsetY.coerceIn(frame.bottom - dh, frame.top)
-    }
-
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                lastX = event.x; lastY = event.y
-                parent?.requestDisallowInterceptTouchEvent(true)
-            }
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                if (event.pointerCount >= 2) {
-                    lastPinchDist = pinchDist(event)
-                    lastPinchMidX = (event.getX(0) + event.getX(1)) / 2f
-                    lastPinchMidY = (event.getY(0) + event.getY(1)) / 2f
-                }
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (event.pointerCount >= 2) {
-                    val dist = pinchDist(event)
-                    val midX = (event.getX(0) + event.getX(1)) / 2f
-                    val midY = (event.getY(0) + event.getY(1)) / 2f
-                    if (lastPinchDist > 0f && dist > 0f) {
-                        val newScale = (scale * dist / lastPinchDist)
-                            .coerceIn(minScale, minScale * 4f)
-                        // Titik gambar di bawah jari tetap di bawah jari.
-                        val imgX = (midX - offsetX) / scale
-                        val imgY = (midY - offsetY) / scale
-                        scale = newScale
-                        offsetX = midX - imgX * scale +
-                            (midX - lastPinchMidX)
-                        offsetY = midY - imgY * scale +
-                            (midY - lastPinchMidY)
-                        clampOffset()
-                        postInvalidateOnAnimation()
-                    }
-                    lastPinchDist = dist
-                    lastPinchMidX = midX
-                    lastPinchMidY = midY
-                } else if (event.pointerCount == 1) {
-                    offsetX += event.x - lastX
-                    offsetY += event.y - lastY
-                    lastX = event.x; lastY = event.y
-                    clampOffset()
-                    postInvalidateOnAnimation()
-                }
-            }
-            MotionEvent.ACTION_POINTER_UP -> {
-                lastPinchDist = 0f
-                val remaining = if (event.actionIndex == 0) 1 else 0
-                if (remaining < event.pointerCount) {
-                    lastX = event.getX(remaining)
-                    lastY = event.getY(remaining)
-                }
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                lastPinchDist = 0f
-                parent?.requestDisallowInterceptTouchEvent(false)
-            }
-        }
-        return true
-    }
-
-    private fun pinchDist(event: MotionEvent): Float {
-        val dx = event.getX(0) - event.getX(1)
-        val dy = event.getY(0) - event.getY(1)
-        return kotlin.math.sqrt(dx * dx + dy * dy)
-    }
-
-    /** Hasil crop persis isi bingkai, lebar 960, rasio = rasio card.
-     *  Null bila gagal (termasuk kehabisan memori), tidak melempar. */
-    fun cropBitmap(): Bitmap? {
-        var out: Bitmap? = null
-        try {
-        if (frame.width() <= 0 || scale <= 0f) return null
-        val srcLeft = ((frame.left - offsetX) / scale).coerceIn(0f, source.width - 1f)
-        val srcTop = ((frame.top - offsetY) / scale).coerceIn(0f, source.height - 1f)
-        val srcW = (frame.width() / scale)
-            .coerceAtMost(source.width - srcLeft)
-        val srcH = (frame.height() / scale)
-            .coerceAtMost(source.height - srcTop)
-        if (srcW < 8f || srcH < 8f) return null
-        val outW = 960
-        val outH = (outW / ratio).toInt().coerceAtLeast(1)
-        out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out!!)
-        canvas.drawBitmap(
-            source,
-            Rect(
-                srcLeft.toInt(), srcTop.toInt(),
-                (srcLeft + srcW).toInt(), (srcTop + srcH).toInt()
-            ),
-            RectF(0f, 0f, outW.toFloat(), outH.toFloat()),
-            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        )
-        return out
-        } catch (_: Throwable) {
-            try { out?.recycle() } catch (_: Throwable) {}
-            return null
-        }
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 0 || h <= 0 || frame.width() <= 0) return
-        canvas.drawColor(Color.BLACK)
-        // Gambar penuh di posisi/zoom sekarang.
-        paint.shader = null
-        paint.color = Color.WHITE
-        canvas.drawBitmap(
-            source, null,
-            RectF(
-                offsetX, offsetY,
-                offsetX + source.width * scale,
-                offsetY + source.height * scale
-            ), paint
-        )
-        // Gelapkan area di luar bingkai.
-        paint.color = Color.argb(175, 0, 0, 0)
-        canvas.drawRect(0f, 0f, w, frame.top, paint)
-        canvas.drawRect(0f, frame.bottom, w, h, paint)
-        canvas.drawRect(0f, frame.top, frame.left, frame.bottom, paint)
-        canvas.drawRect(frame.right, frame.top, w, frame.bottom, paint)
-        // Penggelapan teks yang sama seperti dashboard, di dalam bingkai.
-        // Path/gradient/paint di-cache: onDraw jalan tiap gerakan jari,
-        // alokasi baru tiap frame bikin editor berat/panas.
-        canvas.save()
-        if (cachedClipFrame != frame) {
-            cachedClipFrame = RectF(frame)
-            cachedClipPath.reset()
-            cachedClipPath.addRoundRect(frame, dp(20f), dp(20f), Path.Direction.CW)
-            cachedShadeH = LinearGradient(
-                frame.left, 0f, frame.right, 0f,
-                Color.argb(175, 0, 0, 0), Color.argb(70, 0, 0, 0),
-                Shader.TileMode.CLAMP
-            )
-            cachedShadeV = LinearGradient(
-                0f, frame.top + frame.height() * 0.45f, 0f, frame.bottom,
-                Color.TRANSPARENT, Color.argb(150, 0, 0, 0),
-                Shader.TileMode.CLAMP
-            )
-        }
-        canvas.clipPath(cachedClipPath)
-        paint.shader = cachedShadeH
-        canvas.drawRect(frame, paint)
-        paint.shader = cachedShadeV
-        canvas.drawRect(frame, paint)
-        paint.shader = null
-        drawPreview(canvas)
-        canvas.restore()
-        // Bingkai putih + sudut tebal seperti contoh crop wallpaper.
-        val stroke = cachedStrokePaint
-        stroke.strokeWidth = dp(1.5f)
-        canvas.drawRect(frame, stroke)
-        stroke.strokeWidth = dp(4f)
-        stroke.strokeCap = Paint.Cap.SQUARE
-        val arm = dp(22f)
-        val out = dp(3f)
-        // kiri atas, kanan atas, kiri bawah, kanan bawah
-        canvas.drawLine(frame.left - out, frame.top - out, frame.left - out + arm, frame.top - out, stroke)
-        canvas.drawLine(frame.left - out, frame.top - out, frame.left - out, frame.top - out + arm, stroke)
-        canvas.drawLine(frame.right + out - arm, frame.top - out, frame.right + out, frame.top - out, stroke)
-        canvas.drawLine(frame.right + out, frame.top - out, frame.right + out, frame.top - out + arm, stroke)
-        canvas.drawLine(frame.left - out, frame.bottom + out - arm, frame.left - out, frame.bottom + out, stroke)
-        canvas.drawLine(frame.left - out, frame.bottom + out, frame.left - out + arm, frame.bottom + out, stroke)
-        canvas.drawLine(frame.right + out - arm, frame.bottom + out, frame.right + out, frame.bottom + out, stroke)
-        canvas.drawLine(frame.right + out, frame.bottom + out - arm, frame.right + out, frame.bottom + out, stroke)
-    }
-
-    /** Pratinjau isi card di posisi sebenarnya di dalam bingkai. */
-    private fun drawPreview(canvas: Canvas) {
-        val pad = dp(12f)
-        var nameX = frame.left + pad
-        val headerTop = frame.top + dp(11f)
-        val av = avatar
-        if (av != null && !av.isRecycled) {
-            val size = dp(32f)
-            canvas.save()
-            val path = Path().apply {
-                addRoundRect(
-                    RectF(nameX, headerTop, nameX + size, headerTop + size),
-                    dp(9f), dp(9f), Path.Direction.CW
-                )
-            }
-            canvas.clipPath(path)
-            val sc = maxOf(size / av.width, size / av.height)
-            val dw = av.width * sc
-            val dh = av.height * sc
-            paint.shader = null
-            paint.color = Color.WHITE
-            canvas.drawBitmap(
-                av, null,
-                RectF(
-                    nameX + (size - dw) / 2f, headerTop + (size - dh) / 2f,
-                    nameX + (size + dw) / 2f, headerTop + (size + dh) / 2f
-                ), paint
-            )
-            canvas.restore()
-            nameX += size + dp(8f)
-        }
-        textPaint.color = Color.WHITE
-        textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        textPaint.textSize = dp(16f)
-        canvas.drawText(
-            cardName, nameX,
-            headerTop + dp(22f), textPaint
-        )
-        textPaint.typeface = Typeface.DEFAULT
-        textPaint.textSize = dp(11f)
-        textPaint.color = Color.parseColor("#D8D0E8")
-        canvas.drawText(
-            sessionLine, frame.left + pad,
-            headerTop + dp(32f) + dp(14f), textPaint
-        )
-        // Deretan ikon tab contoh: kotak 44dp + label, posisi asli.
-        val tile = dp(44f)
-        val step = dp(58f)
-        val tileTop = frame.bottom - dp(12f) - dp(13f) - dp(3f) - tile
-        var x = frame.left + pad
-        for (labelText in tabLabels) {
-            if (x + tile > frame.right - dp(4f)) break
-            paint.shader = null
-            paint.color = Color.argb(235, 20, 20, 20)
-            canvas.drawRoundRect(
-                RectF(x, tileTop, x + tile, tileTop + tile),
-                dp(13f), dp(13f), paint
-            )
-            textPaint.color = Color.WHITE
-            textPaint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            textPaint.textSize = dp(17f)
-            textPaint.textAlign = Paint.Align.CENTER
-            val initial = if (labelText == "Tab baru") "+"
-                else labelText.take(1).uppercase()
-            canvas.drawText(
-                initial, x + tile / 2f,
-                tileTop + tile / 2f + dp(6f), textPaint
-            )
-            textPaint.typeface = Typeface.DEFAULT
-            textPaint.textSize = dp(10f)
-            textPaint.color = Color.parseColor("#E6E0F5")
-            val shown = if (labelText.length > 9) labelText.take(8) + "…"
-                else labelText
-            canvas.drawText(
-                shown, x + tile / 2f,
-                tileTop + tile + dp(13f), textPaint
-            )
-            textPaint.textAlign = Paint.Align.LEFT
-            x += step
-        }
     }
 }
