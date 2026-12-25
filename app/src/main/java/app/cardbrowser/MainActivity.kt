@@ -2312,6 +2312,64 @@ class MainActivity : AppCompatActivity() {
             r.addView(label(text, 15f, textMain))
             sheet.addView(r)
         }
+        // Baris toggle ala Chrome "Situs desktop": kotak ceklis di
+        // kanan, kuning tercentang saat nyala, kosong saat mati.
+        // Ketuk baris mengubah toggle + ceklis langsung, menu tetap
+        // terbuka. Fungsi toggle tidak berubah.
+        fun toggleRow(icon: String, text: String, checked: () -> Boolean, action: () -> Unit) {
+            lateinit var box: android.widget.TextView
+            fun paintBox() {
+                val on = checked()
+                box.text = if (on) "\u2713" else ""
+                box.setTextColor(Color.BLACK)
+                box.background = GradientDrawable().apply {
+                    cornerRadius = dpF(5f)
+                    if (on) setColor(Color.parseColor("#FFC107"))
+                    else {
+                        setColor(Color.TRANSPARENT)
+                        setStroke(dp(2), Color.parseColor("#8A8A8A"))
+                    }
+                }
+                box.contentDescription = text + if (on) " nyala" else " mati"
+            }
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), 0, dp(12), 0)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(48)
+                )
+                isClickable = true
+                isFocusable = true
+                contentDescription = text
+                setOnClickListener {
+                    action()
+                    paintBox()
+                }
+            }
+            r.addView(label(icon, 16f, textMain).apply {
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(chip)
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+                    marginEnd = dp(12)
+                }
+            })
+            r.addView(label(text, 15f, textMain).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+            })
+            box = label("", 16f, Color.BLACK, bold = true).apply {
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
+            }
+            paintBox()
+            r.addView(box)
+            sheet.addView(r)
+        }
         row("🍪", "Cookie") { showCookiePanel() }
         row("⌂", "Home / daftar card") {
             syncCurrentTab()
@@ -2319,13 +2377,13 @@ class MainActivity : AppCompatActivity() {
         }
         row("↻", "Refresh") { webViews[currentTabId]?.reload() }
         row("🔗", "Buka alamat…") { promptEditUrl() }
-        row("⛶", if (tab?.desktopMode == true) "Mode desktop ✓" else "Mode desktop") {
+        toggleRow("⛶", "Mode desktop", { tab?.desktopMode == true }) {
             if (tab != null) toggleDesktopMode(card, tab)
         }
-        row("🛡", if (adBlockEnabled) "Adblocker ✓" else "Adblocker mati") {
+        toggleRow("🛡", "Adblocker", { adBlockEnabled }) {
             toggleAdBlock()
         }
-        row("▶", if (ytAutoplayNext) "Autoplay video berikutnya ✓" else "Autoplay video berikutnya mati") {
+        toggleRow("▶", "Autoplay video berikutnya", { ytAutoplayNext }) {
             toggleYtAutoplay()
         }
         dialog.setContentView(sheet)
