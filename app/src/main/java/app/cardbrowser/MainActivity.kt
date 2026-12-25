@@ -4458,8 +4458,8 @@ private class ShieldIconView(context: Context) : View(context) {
             moveTo(cx, cy - s)
             lineTo(cx + s * 0.78f, cy - s * 0.62f)
             lineTo(cx + s * 0.78f, cy + s * 0.15f)
-            quadraticTo(cx + s * 0.78f, cy + s * 0.72f, cx, cy + s)
-            quadraticTo(cx - s * 0.78f, cy + s * 0.72f, cx - s * 0.78f, cy + s * 0.15f)
+            quadTo(cx + s * 0.78f, cy + s * 0.72f, cx, cy + s)
+            quadTo(cx - s * 0.78f, cy + s * 0.72f, cx - s * 0.78f, cy + s * 0.15f)
             lineTo(cx - s * 0.78f, cy - s * 0.62f)
             close()
         }
