@@ -329,7 +329,7 @@ class MainActivity : AppCompatActivity() {
         if (uri != null && cardId != null) {
             val card = cards.firstOrNull { it.id == cardId }
             if (card != null) {
-                val bmp = decodePickedImage(uri, 1600)
+                val bmp = decodePickedImage(uri, 1280)
                 if (bmp != null) {
                     // Jangan langsung pasang: king atur posisi/crop dulu.
                     showBgEditor(card, bmp)
@@ -1024,24 +1024,54 @@ class MainActivity : AppCompatActivity() {
         return ((widthDp - 28f) / 143f).coerceIn(1.8f, 3.2f)
     }
 
-    private fun writeBitmapJpeg(target: File, bmp: Bitmap, quality: Int): Boolean {
+    /** Tulis JPEG ke file temp + verifikasi bounds saja (hemat memori:
+     *  tidak decode bitmap penuh). Null bila gagal apa pun. */
+    private fun writeBitmapJpegTemp(target: File, bmp: Bitmap, quality: Int): File? {
+        val temp = File(target.parentFile, target.name + ".tmp")
         return try {
-            val temp = File(target.parentFile, target.name + ".tmp")
             FileOutputStream(temp).use { out ->
                 if (!bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)) {
-                    temp.delete(); return false
+                    temp.delete(); return null
                 }
                 out.flush(); out.channel.force(true)
             }
-            if (BitmapFactory.decodeFile(temp.absolutePath) == null) {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(temp.absolutePath, opts)
+            if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+                temp.delete(); return null
+            }
+            temp
+        } catch (_: Throwable) {
+            try { temp.delete() } catch (_: Throwable) {}
+            null
+        }
+    }
+
+    /** Ganti target dengan temp; file lama dicadangkan dulu dan
+     *  dipulihkan bila penggantian gagal di tengah. */
+    private fun commitTempFile(temp: File, target: File): Boolean {
+        val backup = File(target.parentFile, target.name + ".bak")
+        return try {
+            try { backup.delete() } catch (_: Throwable) {}
+            val hadOld = target.exists()
+            if (hadOld && !target.renameTo(backup)) {
                 temp.delete(); return false
             }
-            if (target.exists() && !target.delete()) { temp.delete(); return false }
-            if (!temp.renameTo(target)) { temp.delete(); return false }
+            if (!temp.renameTo(target)) {
+                if (hadOld) backup.renameTo(target)
+                temp.delete(); return false
+            }
+            try { backup.delete() } catch (_: Throwable) {}
             true
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
+            try { temp.delete() } catch (_: Throwable) {}
             false
         }
+    }
+
+    private fun writeBitmapJpeg(target: File, bmp: Bitmap, quality: Int): Boolean {
+        val temp = writeBitmapJpegTemp(target, bmp, quality) ?: return false
+        return commitTempFile(temp, target)
     }
 
     /** Layar atur posisi background: geser + cubit zoom di dalam
@@ -1097,7 +1127,10 @@ class MainActivity : AppCompatActivity() {
             isClickable = true
             setOnClickListener { closeBgEditor() }
         })
-        buttons.addView(label("Pasang background", 15f, accentDark, bold = true).apply {
+        lateinit var cancelBtn: View
+        lateinit var installBtn: android.widget.TextView
+        cancelBtn = buttons.getChildAt(0)
+        installBtn = label("Pasang background", 15f, accentDark, bold = true).apply {
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 cornerRadius = dpF(14f); setColor(Color.WHITE)
@@ -1105,23 +1138,83 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, dp(50), 1.4f)
             isClickable = true
             setOnClickListener {
-                val crop = editor.cropBitmap()
-                val origOk = writeBitmapJpeg(bgOrigFile(card), source, 88)
-                val cropOk = crop != null &&
-                    writeBitmapJpeg(bgFile(card), crop, 88)
-                if (cropOk && crop != null) {
-                    card.bgPath = bgFile(card).absolutePath
-                    if (origOk) card.bgOrigPath = bgOrigFile(card).absolutePath
-                    bgBitmaps[card.id] = crop
-                    saveState(durable = true)
-                    closeBgEditor()
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Background ${card.name} dipasang.",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    refreshCurrentUi()
-                } else {
+                // Anti-FC: kegagalan apa pun (termasuk OutOfMemoryError)
+                // jadi toast, editor tetap terbuka, aplikasi tidak jatuh.
+                try {
+                    val crop = editor.cropBitmap()
+                    if (crop == null) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Background gagal disimpan, coba lagi.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return@setOnClickListener
+                    }
+                    isEnabled = false
+                    cancelBtn.isEnabled = false
+                    text = "Menyimpan\u2026"
+                    // Tulis file di thread latar agar UI tidak macet.
+                    Thread {
+                        var origOk = false
+                        var cropOk = false
+                        try {
+                            // Siapkan kedua temp dulu; background lama
+                            // baru diganti setelah temp crop terbukti utuh.
+                            val cropTemp = writeBitmapJpegTemp(bgFile(card), crop, 88)
+                            val origTemp = writeBitmapJpegTemp(bgOrigFile(card), source, 88)
+                            if (cropTemp != null) {
+                                cropOk = commitTempFile(cropTemp, bgFile(card))
+                            }
+                            if (cropOk && origTemp != null) {
+                                origOk = commitTempFile(origTemp, bgOrigFile(card))
+                            } else {
+                                try { origTemp?.delete() } catch (_: Throwable) {}
+                            }
+                        } catch (_: Throwable) {
+                            cropOk = false
+                        }
+                        runOnUiThread {
+                            try {
+                                if (cropOk) {
+                                    card.bgPath = bgFile(card).absolutePath
+                                    if (origOk) card.bgOrigPath =
+                                        bgOrigFile(card).absolutePath
+                                    bgBitmaps[card.id] = crop
+                                    saveState(durable = true)
+                                    closeBgEditor()
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Background ${card.name} dipasang.",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    refreshCurrentUi()
+                                } else {
+                                    try { crop.recycle() } catch (_: Throwable) {}
+                                    isEnabled = true
+                                    cancelBtn.isEnabled = true
+                                    text = "Pasang background"
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Background gagal disimpan, coba lagi.",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            } catch (_: Throwable) {
+                                isEnabled = true
+                                cancelBtn.isEnabled = true
+                                text = "Pasang background"
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Background gagal disimpan, coba lagi.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }.start()
+                } catch (_: Throwable) {
+                    isEnabled = true
+                    cancelBtn.isEnabled = true
+                    text = "Pasang background"
                     Toast.makeText(
                         this@MainActivity,
                         "Background gagal disimpan, coba lagi.",
@@ -1129,7 +1222,8 @@ class MainActivity : AppCompatActivity() {
                     ).show()
                 }
             }
-        })
+        }
+        buttons.addView(installBtn)
         panel.addView(buttons)
         bgEditorPanel = panel
         root.addView(panel, FrameLayout.LayoutParams(
@@ -5091,8 +5185,11 @@ private class BgCropView(
         return kotlin.math.sqrt(dx * dx + dy * dy)
     }
 
-    /** Hasil crop persis isi bingkai, lebar 1080, rasio = rasio card. */
+    /** Hasil crop persis isi bingkai, lebar 960, rasio = rasio card.
+     *  Null bila gagal (termasuk kehabisan memori), tidak melempar. */
     fun cropBitmap(): Bitmap? {
+        var out: Bitmap? = null
+        try {
         if (frame.width() <= 0 || scale <= 0f) return null
         val srcLeft = ((frame.left - offsetX) / scale).coerceIn(0f, source.width - 1f)
         val srcTop = ((frame.top - offsetY) / scale).coerceIn(0f, source.height - 1f)
@@ -5101,10 +5198,10 @@ private class BgCropView(
         val srcH = (frame.height() / scale)
             .coerceAtMost(source.height - srcTop)
         if (srcW < 8f || srcH < 8f) return null
-        val outW = 1080
+        val outW = 960
         val outH = (outW / ratio).toInt().coerceAtLeast(1)
-        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
+        out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out!!)
         canvas.drawBitmap(
             source,
             Rect(
@@ -5115,6 +5212,10 @@ private class BgCropView(
             Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         )
         return out
+        } catch (_: Throwable) {
+            try { out?.recycle() } catch (_: Throwable) {}
+            return null
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
