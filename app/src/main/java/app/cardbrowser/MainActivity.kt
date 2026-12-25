@@ -202,6 +202,66 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+    // Keputusan king: tab tidak aktif mati sendiri sesudah 30 detik,
+    // kecuali YouTube yang sedang playing. Cookie/cache/sesi profil
+    // card tetap aman; daftar tab + URL terakhir tersimpan; buka lagi
+    // tab memuat ulang halaman dan tetap login. Tab Muse terparkir
+    // ikut mati, jadi auto-approval hanya pada tab Muse yang hidup.
+    private val lastTabActiveAt = mutableMapOf<String, Long>()
+    private val tabReaperHandler = Handler(Looper.getMainLooper())
+    private val tabReaper = object : Runnable {
+        override fun run() {
+            try { reapInactiveTabs() } catch (_: Throwable) {}
+            tabReaperHandler.postDelayed(this, 5000L)
+        }
+    }
+    private fun reapInactiveTabs() {
+        // Tunda bila ada panel/editor terbuka atau unduhan blob berjalan.
+        if (cookiePanel != null || bgEditorPanel != null ||
+            approvalPanel != null || blobDownloads.isNotEmpty()
+        ) return
+        val now = System.currentTimeMillis()
+        currentTabId?.let { lastTabActiveAt[it] = now }
+        var ytStateChanged = false
+        var killedAny = false
+        for ((tabId, wv) in webViews.toList()) {
+            if (tabId == currentTabId) continue
+            if (tabId in playingYtTabs) continue
+            val last = lastTabActiveAt[tabId]
+            if (last == null) { lastTabActiveAt[tabId] = now; continue }
+            if (now - last < 30000L) continue
+            // Simpan URL/judul terakhir sebelum WebView dihancurkan.
+            val tab = cards.flatMap { it.tabs }.firstOrNull { it.id == tabId }
+            val url = try { wv.url } catch (_: Throwable) { null }
+            if (tab != null && !url.isNullOrBlank() &&
+                !url.startsWith("data:")
+            ) tab.url = url
+            val title = try { wv.title } catch (_: Throwable) { null }
+            if (tab != null && !title.isNullOrBlank()) tab.title = title
+            killedAny = true
+            webViews.remove(tabId)
+            approvalsByTab.remove(tabId)
+            approvalInjectedAt.remove(tabId)
+            lastAvatarCheckAt.remove(tabId)
+            ytAdblockHandlers.remove(tabId)
+            if (lastYtTabId == tabId) {
+                lastYtTabId = null
+                if (ytPausedByUser) { ytPausedByUser = false; ytStateChanged = true }
+            }
+            try {
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.stopLoading()
+                wv.destroy()
+            } catch (_: Throwable) {}
+        }
+        pendingApprovals = approvalsByTab.values.flatten()
+            .sortedBy { if (it.tabId == currentTabId) 0 else 1 }
+        updateShieldVisibility()
+        if (killedAny) {
+            if (ytStateChanged) updatePlaybackService() else updateMiniplayer()
+            saveState()
+        }
+    }
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private var adBlockEnabled = true
     // Autoplay video berikutnya YouTube: bawaan mati, pratinjau feed
@@ -445,11 +505,8 @@ class MainActivity : AppCompatActivity() {
         root = FrameLayout(this).apply { setBackgroundColor(bg) }
         setContentView(root)
         showHome()
-        // Pantau kartu izin di semua akun/card Muse, bukan hanya tab yang
-        // sedang dibuka, supaya perisai dan auto-approval tetap bekerja
-        // saat pemilik sedang membuka akun lain.
-        ensureBackgroundMuseTabs()
         startApprovalPolling()
+        tabReaperHandler.postDelayed(tabReaper, 5000L)
         ytHandler.postDelayed(ytPoll, 2000)
     }
 
@@ -1724,6 +1781,7 @@ class MainActivity : AppCompatActivity() {
         (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
             ?.hideSoftInputFromWindow(root.windowToken, 0)
         approvalPanel = null
+        currentTabId?.let { lastTabActiveAt[it] = System.currentTimeMillis() }
         currentCardId = null
         currentTabId = null
         browserFrame = null
@@ -2170,6 +2228,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
         card.used = true
+        val nowMs = System.currentTimeMillis()
+        currentTabId?.let { if (it != tab.id) lastTabActiveAt[it] = nowMs }
+        lastTabActiveAt[tab.id] = nowMs
         if (currentCardId == null || currentTabId != tab.id) {
             resetBackBoundary(tab)
         }
@@ -2588,6 +2649,7 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureWebView(card: CardState, tab: TabState): WebView {
         webViews[tab.id]?.let { return it }
+        lastTabActiveAt[tab.id] = System.currentTimeMillis()
         val wv = KeepAliveWebView(this)
         // Profil card dipasang sebelum halaman apa pun dimuat.
         ProfileStore.getInstance().getOrCreateProfile("card_${card.id}")
@@ -3737,6 +3799,7 @@ class MainActivity : AppCompatActivity() {
         // Navigasi/buka tab: mode cepat sesaat, lalu melambat sendiri.
         approvalFastUntil = System.currentTimeMillis() + 30000L
         approvalHandler.removeCallbacks(approvalPoll)
+        tabReaperHandler.removeCallbacks(tabReaper)
         approvalHandler.postDelayed(approvalPoll, 800)
     }
 
@@ -3750,25 +3813,10 @@ class MainActivity : AppCompatActivity() {
             host == "agent.meta.ai" || host.endsWith(".agent.meta.ai")
     }
 
-    // Buat WebView untuk tab muse.ai di card lain yang belum pernah dibuka
-    // pada sesi aplikasi ini, supaya halamannya termuat dan kartu izinnya
-    // bisa terdeteksi walau pemilik sedang membuka akun lain.
-    private fun ensureBackgroundMuseTabs() {
-        if (!multiProfileSupported) return
-        for (card in cards) {
-            if (!card.used) continue
-            for (tab in card.tabs) {
-                if (tab.id == currentTabId) continue
-                if (isMuseUrl(tab.url)) ensureWebView(card, tab)
-            }
-        }
-    }
-
     // Parkir WebView muse.ai yang tidak sedang dibuka di lapisan penuh
     // layar di belakang konten utama (transparan, tidak bisa disentuh),
     // supaya JavaScript halamannya tetap hidup dan bisa dipindai/diklik.
     private fun addGlobalApprovalOverlays() {
-        ensureBackgroundMuseTabs()
         val holder = FrameLayout(this).apply {
             isClickable = false
             isFocusable = false
@@ -4183,7 +4231,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pollApprovalCards() {
-        ensureBackgroundMuseTabs()
+        // Hanya tab Muse yang masih hidup; tab nonaktif >30 dtk sudah
+        // dimatikan reaper dan tidak dihidupkan lagi di sini.
         // Pindai semua tab muse.ai di semua card/akun, bukan hanya tab
         // yang sedang dibuka. Inilah yang membuat ikon approval dan
         // auto-approval tetap bekerja saat membuka akun lain.
