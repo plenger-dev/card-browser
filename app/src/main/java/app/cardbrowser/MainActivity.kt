@@ -341,6 +341,9 @@ class MainActivity : AppCompatActivity() {
     // sekali pakai yang hanya dibuat saat DownloadListener terpicu klik
     // unduh pengguna. Bridge JS menolak semua panggilan tanpa token ini.
     private val blobDownloads = mutableMapOf<String, BlobDownloadSession>()
+    // URL unduhan eksplisit (atribut download) dari hook JS, agar
+    // klik pratinjau video tidak ikut terunduh.
+    private val explicitDownloads = mutableMapOf<String, Long>()
     private val ytAdblockHandlers = mutableMapOf<String, ScriptHandler>()
     private var pendingAvatarCardId: String? = null
     private val avatarBitmaps = mutableMapOf<String, Bitmap>()
@@ -2670,6 +2673,12 @@ class MainActivity : AppCompatActivity() {
                 view: WebView?, request: WebResourceRequest?
             ): Boolean {
                 val url = request?.url?.toString() ?: return false
+                if (view != null && looksLikeVideo(url, null) &&
+                    !isExplicitDownload(url)
+                ) {
+                    showInlineVideo(view, url)
+                    return true
+                }
                 if (url.startsWith("http://") || url.startsWith("https://") ||
                     url.startsWith("data:") || url.startsWith("about:")
                 ) return false
@@ -2885,6 +2894,15 @@ class MainActivity : AppCompatActivity() {
     // Harus publik: WebView memanggil metode bridge lewat refleksi.
     inner class BlobDownloadBridge {
         @JavascriptInterface
+        fun markExplicitDownload(url: String?) {
+            if (!url.isNullOrBlank()) {
+                synchronized(explicitDownloads) {
+                    explicitDownloads[url] = System.currentTimeMillis()
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun suggestName(token: String?, name: String?) {
             val session = sessionFor(token) ?: return
             val clean = sanitizeFileName(name ?: "")
@@ -2986,10 +3004,64 @@ class MainActivity : AppCompatActivity() {
         return if (!ext.isNullOrBlank()) "download.$ext" else "download.bin"
     }
 
+    private fun isExplicitDownload(url: String): Boolean {
+        synchronized(explicitDownloads) {
+            val at = explicitDownloads.remove(url) ?: return false
+            return System.currentTimeMillis() - at < 30000L
+        }
+    }
+
+    private fun looksLikeVideo(url: String, mimeType: String?): Boolean {
+        if (mimeType?.startsWith("video/") == true) return true
+        val path = url.substringBefore('?').substringBefore('#').lowercase()
+        return listOf(".mp4", ".webm", ".mov", ".m4v", ".3gp")
+            .any { path.endsWith(it) }
+    }
+
+    /** Putar video sebagai pratinjau overlay di halaman yang sama,
+     *  bukan unduhan dan bukan navigasi meninggalkan chat. */
+    private fun showInlineVideo(wv: WebView, url: String) {
+        val quoted = org.json.JSONObject.quote(url)
+        wv.evaluateJavascript(
+            "(function(){try{" +
+            "var old=document.getElementById('cb-video-preview');" +
+            "if(old)old.remove();" +
+            "var d=document.createElement('div');d.id='cb-video-preview';" +
+            "d.style.cssText='position:fixed;inset:0;z-index:2147483647;" +
+            "background:rgba(0,0,0,.92);display:flex;align-items:center;" +
+            "justify-content:center;';" +
+            "var v=document.createElement('video');" +
+            "v.src=" + quoted + ";v.controls=true;v.autoplay=true;" +
+            "v.playsInline=true;" +
+            "v.style.cssText='max-width:100%;max-height:100%;';" +
+            "var x=document.createElement('button');x.textContent='\u2715';" +
+            "x.style.cssText='position:absolute;top:14px;right:14px;" +
+            "width:42px;height:42px;border-radius:50%;border:0;" +
+            "background:rgba(255,255,255,.16);color:#fff;font-size:20px;';" +
+            "x.onclick=function(){v.pause();d.remove();};" +
+            "d.onclick=function(e){if(e.target===d){v.pause();d.remove();}};" +
+            "d.appendChild(v);d.appendChild(x);document.body.appendChild(d);" +
+            "v.play().catch(function(){});" +
+            "}catch(e){}})();",
+            null
+        )
+    }
+
     private fun startDownload(
         card: CardState, wv: WebView, url: String, userAgent: String?,
         contentDisposition: String?, mimeType: String?
     ) {
+        // Klik pratinjau video (tanpa atribut download dan tanpa
+        // Content-Disposition attachment) diputar inline, tidak
+        // diunduh. Unduhan eksplisit tetap jalan nama asli.
+        val attachment = contentDisposition
+            ?.contains("attachment", ignoreCase = true) == true
+        if (looksLikeVideo(url, mimeType) && !attachment &&
+            !isExplicitDownload(url)
+        ) {
+            showInlineVideo(wv, url)
+            return
+        }
         val fileName = downloadFileName(url, contentDisposition, mimeType)
         when {
             url.startsWith("blob:", ignoreCase = true) ->
@@ -4927,8 +4999,18 @@ private const val BLOB_DOWNLOAD_HOOK_JS = """
           return revokeObjectURL(url);
         };
         const remember = (link) => {
-          const url = link && link.href;
-          if (!url || !url.startsWith('blob:')) return;
+          // Hanya klik unduhan eksplisit (atribut download). Klik
+          // pratinjau video/media tanpa atribut itu bukan unduhan.
+          if (!link || !link.hasAttribute('download')) return;
+          const url = link.href;
+          if (!url) return;
+          try {
+            if (window.CardBrowserDownload &&
+                CardBrowserDownload.markExplicitDownload) {
+              CardBrowserDownload.markExplicitDownload(url);
+            }
+          } catch (_) {}
+          if (!url.startsWith('blob:')) return;
           const expiresAt = Date.now() + 15000;
           downloads.set(url, {
             name: link.download || '',
