@@ -90,7 +90,14 @@ data class TabState(
     var url: String = "",
     var title: String = "Tab baru",
     var desktopMode: Boolean = false,
-    var iconPath: String = ""
+    var iconPath: String = "",
+    // Sesi per tab: nama profil WebView stabil milik tab ini.
+    // Tab manual baru mulai profil kosong; popup mewarisi profil
+    // tab pembukanya supaya sesi proxy/login popup tidak putus.
+    var profileName: String = "tab_$id",
+    // Petunjuk URL pembuka popup, tidak disimpan. Dipakai memilih
+    // user-agent bersih sebelum URL popup pertama diketahui.
+    var openerUrlHint: String = ""
 )
 
 data class CardState(
@@ -332,6 +339,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun isStealthyUrl(url: String): Boolean =
         AdBlocker.isStealthyHost(hostOf(url))
+
+    private fun isShifterUrl(url: String): Boolean =
+        AdBlocker.isShifterHost(hostOf(url))
+
+    private fun isWebProxyUrl(url: String): Boolean =
+        isStealthyUrl(url) || isShifterUrl(url)
 
     /** Spotify: catat tab yang sedang playing (dikecualikan dari mati
      *  30 detik seperti YouTube) + mute otomatis saat iklan terdeteksi
@@ -1019,26 +1032,42 @@ class MainActivity : AppCompatActivity() {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
+                val cardId = o.optString("id", UUID.randomUUID().toString())
                 val tabsArr = o.optJSONArray("tabs") ?: JSONArray()
                 val tabs = mutableListOf<TabState>()
                 for (j in 0 until tabsArr.length()) {
                     val t = tabsArr.getJSONObject(j)
+                    val tabId = t.optString("id", UUID.randomUUID().toString())
+                    // Migrasi sesi per card -> per tab: tab pertama
+                    // mewarisi profil card lama persis (cookie/cache/
+                    // storage login lama tidak hilang), tab lain yang
+                    // sudah ada dapat profil sendiri dan mungkin perlu
+                    // login ulang. Profil lama tidak dihapus di sini.
+                    val savedProfile = t.optString("profileName", "")
+                    val profileName = when {
+                        savedProfile.isNotBlank() -> savedProfile
+                        j == 0 -> "card_$cardId"
+                        else -> "tab_$tabId"
+                    }
                     tabs += TabState(
-                        id = t.optString("id", UUID.randomUUID().toString()),
+                        id = tabId,
                         url = t.optString("url", ""),
                         title = t.optString("title", "Tab baru"),
                         desktopMode = t.optBoolean("desktopMode", false),
-                        iconPath = t.optString("iconPath", "")
+                        iconPath = t.optString("iconPath", ""),
+                        profileName = profileName
                     )
                 }
-                if (tabs.isEmpty()) tabs += TabState()
+                if (tabs.isEmpty()) {
+                    tabs += TabState(profileName = "card_$cardId")
+                }
                 val cardName = o.optString("name", "Card ${i + 1}")
                 // Data lama belum punya tanda terpakai: card yang sudah diganti
                 // namanya dianggap terpakai. Card bawaan kosong disembunyikan
                 // di layar awal, datanya tetap disimpan dan bisa dimunculkan lagi.
                 val inferredUsed = !cardName.matches(Regex("Card \\d+"))
                 cards += CardState(
-                    id = o.optString("id", UUID.randomUUID().toString()),
+                    id = cardId,
                     name = cardName,
                     tabs = tabs,
                     activeTabId = o.optString("activeTabId", tabs.first().id),
@@ -1083,6 +1112,7 @@ class MainActivity : AppCompatActivity() {
                         .put("title", tab.title)
                         .put("desktopMode", tab.desktopMode)
                         .put("iconPath", tab.iconPath)
+                        .put("profileName", tab.profileName)
                 )
             }
             arr.put(
@@ -1736,7 +1766,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         titles.addView(label("Card Browser", 23f, textMain, bold = true))
-        titles.addView(label("${cards.count { it.used }} profil terpakai · sesi terpisah", 12f, textMuted).apply {
+        titles.addView(label("${cards.count { it.used }} card terpakai · sesi tiap tab terpisah", 12f, textMuted).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(2) }
@@ -1762,7 +1792,7 @@ class MainActivity : AppCompatActivity() {
         if (!multiProfileSupported) {
             column.addView(label(
                 "WebView di HP ini belum mendukung profil terpisah. " +
-                    "Browser tidak dibuka supaya sesi card tidak kecampur.",
+                    "Browser tidak dibuka supaya sesi tiap tab tidak kecampur.",
                 13f, warning
             ).apply {
                 background = clayCard(16)
@@ -2022,12 +2052,21 @@ class MainActivity : AppCompatActivity() {
         deleteBgFiles(card)
         avatarBitmaps.remove(card.id)
         bgBitmaps.remove(card.id)
+        val profileNames = card.tabs.map { it.profileName }
+            .filter { it.isNotBlank() }.toMutableSet()
+        profileNames += "card_${card.id}"
         cards.remove(card)
         if (multiProfileSupported) {
-            try {
-                ProfileStore.getInstance().deleteProfile("card_${card.id}")
-            } catch (_: Exception) {
-                // Profil WebView lama dibiarkan; card-nya sudah terhapus.
+            // Hapus semua profil tab card ini, kecuali profil yang
+            // masih dirujuk tab card lain (seharusnya tidak terjadi,
+            // tetapi jangan pernah menghapus sesi yang masih dipakai).
+            val stillUsed = cards.flatMap { it.tabs }
+                .map { it.profileName }.toSet()
+            for (name in profileNames - stillUsed) {
+                try {
+                    ProfileStore.getInstance().deleteProfile(name)
+                } catch (_: Exception) {
+                }
             }
         }
         if (cards.isEmpty()) {
@@ -2049,7 +2088,10 @@ class MainActivity : AppCompatActivity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Tutup tab?")
-            .setMessage(shortTitle(tab))
+            .setMessage(
+                shortTitle(tab) +
+                    "\nSesi login tab ini ikut dihapus. Tab lain aman."
+            )
             .setNegativeButton("Batal", null)
             .setPositiveButton("Tutup") { _, _ -> closeTab(card, tab) }
             .show()
@@ -2068,6 +2110,23 @@ class MainActivity : AppCompatActivity() {
             wv.destroy()
         }
         card.tabs.remove(tab)
+        approvalsByTab.remove(tab.id)
+        lastTabActiveAt.remove(tab.id)
+        backFloorByTab.remove(tab.id)
+        navStackByTab.remove(tab.id)
+        museMainUrlByTab.remove(tab.id)
+        playingSpotifyTabs.remove(tab.id)
+        ytAdblockHandlers.remove(tab.id)
+        if (multiProfileSupported && tab.profileName.isNotBlank() &&
+            cards.flatMap { it.tabs }.none { it.profileName == tab.profileName }
+        ) {
+            // Tutup tab = sesi tab itu dibuang. Popup yang mewarisi
+            // profil pembuka tidak menghapusnya selama masih dirujuk.
+            try {
+                ProfileStore.getInstance().deleteProfile(tab.profileName)
+            } catch (_: Exception) {
+            }
+        }
         if (card.activeTabId == tab.id) card.activeTabId = card.tabs.first().id
         saveState()
         if (currentCardId == card.id) {
@@ -2171,7 +2230,7 @@ class MainActivity : AppCompatActivity() {
                 .setTitle("Profil terpisah belum didukung")
                 .setMessage(
                     "WebView di HP ini belum mendukung profil terpisah, jadi browser " +
-                        "tidak dibuka supaya sesi antar-card tidak kecampur."
+                        "tidak dibuka supaya sesi antar-tab tidak kecampur."
                 )
                 .setPositiveButton("Mengerti", null)
                 .show()
@@ -2476,8 +2535,10 @@ class MainActivity : AppCompatActivity() {
                 // pas selebar layar HP, bisa dicubit zoom sesudahnya.
                 val screenW = resources.displayMetrics.widthPixels
                 wv.setInitialScale((screenW * 100 / 1280).coerceIn(10, 100))
-            } else if (isStealthyUrl(tab.url)) {
-                // Web proxy Stealthy: UA Chrome mobile tanpa penanda
+            } else if (isWebProxyUrl(tab.url) ||
+                isWebProxyUrl(tab.openerUrlHint)
+            ) {
+                // Web proxy Shifter/Stealthy: UA Chrome mobile tanpa penanda
                 // "; wv" WebView, sesi proxy-nya menolak/menggantung
                 // browser yang terdeteksi WebView.
                 userAgentString =
@@ -2694,9 +2755,12 @@ class MainActivity : AppCompatActivity() {
         webViews[tab.id]?.let { return it }
         lastTabActiveAt[tab.id] = System.currentTimeMillis()
         val wv = KeepAliveWebView(this)
-        // Profil card dipasang sebelum halaman apa pun dimuat.
-        ProfileStore.getInstance().getOrCreateProfile("card_${card.id}")
-        WebViewCompat.setProfile(wv, "card_${card.id}")
+        // Profil tab ini dipasang sebelum halaman apa pun dimuat.
+        // Cookie/cache/storage tiap tab terpisah, tidak berbagi
+        // dalam satu card. Nama profil persisten di TabState.
+        if (tab.profileName.isBlank()) tab.profileName = "tab_${tab.id}"
+        ProfileStore.getInstance().getOrCreateProfile(tab.profileName)
+        WebViewCompat.setProfile(wv, tab.profileName)
         val cookieManager = WebViewCompat.getProfile(wv).cookieManager
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(wv, true)
@@ -2715,7 +2779,7 @@ class MainActivity : AppCompatActivity() {
             loadWithOverviewMode = true
             useWideViewPort = true
             cacheMode = WebSettings.LOAD_DEFAULT
-            // Web proxy (Stealthy) menyajikan sesi lewat iframe/
+            // Web proxy (Shifter/Stealthy) menyajikan sesi lewat iframe/
             // websocket yang bisa mencampur http di halaman https.
             // Mode kompatibilitas mengizinkan subresource campuran
             // yang aman; bawaan WebView menolaknya dan sesi proxy
@@ -2768,10 +2832,12 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                // Masuk web proxy Stealthy dari tab biasa: ganti UA
-                // sekali (tanpa penanda WebView) lalu muat ulang,
-                // sesudah itu UA sudah bersih dan tidak reload lagi.
-                if (view != null && isStealthyUrl(url ?: "") &&
+                // Masuk web proxy Shifter/Stealthy dari tab biasa:
+                // ganti UA sekali (tanpa penanda WebView) lalu muat
+                // ulang, sesudah itu UA bersih dan tidak reload lagi.
+                // Penanda "; wv" bisa membuat reCAPTCHA/sesi Shifter
+                // menggantung di "Preparing your browsing session...".
+                if (view != null && isWebProxyUrl(url ?: "") &&
                     (view.settings.userAgentString ?: "").contains("; wv")
                 ) {
                     tab.url = url ?: tab.url
@@ -2807,10 +2873,10 @@ class MainActivity : AppCompatActivity() {
                     approvalHandler.postDelayed({ pollApprovalCards() }, 600)
                 }
                 // Skrip kosmetik adblocker tidak disuntikkan ke web
-                // proxy Stealthy: wadah sesi proxy bisa ikut
-                // disembunyikan dan sesinya tidak pernah selesai.
+                // proxy Shifter/Stealthy: wadah sesi/reCAPTCHA bisa
+                // ikut disembunyikan dan sesinya tidak selesai.
                 if (view != null && adBlockEnabled &&
-                    !isStealthyUrl(url ?: "")
+                    !isWebProxyUrl(url ?: "")
                 ) {
                     view.evaluateJavascript(AdBlocker.cosmeticJs, null)
                 }
@@ -2894,7 +2960,16 @@ class MainActivity : AppCompatActivity() {
                 view: WebView?, isDialog: Boolean, isUserGesture: Boolean,
                 resultMsg: Message?
             ): Boolean {
-                val newTab = TabState()
+                // Popup/window.open (termasuk tab sesi Shifter sesudah
+                // reCAPTCHA) mewarisi profil tab pembukanya. Kalau
+                // diberi profil kosong, cookie sesi proxy/login popup
+                // putus dan halaman nyangkut menyiapkan sesi. Tab
+                // manual dari tombol + tetap profil kosong sendiri.
+                val newTab = TabState(
+                    desktopMode = tab.desktopMode,
+                    profileName = tab.profileName,
+                    openerUrlHint = view?.url ?: tab.url
+                )
                 card.tabs += newTab
                 val newWv = ensureWebView(card, newTab)
                 val transport = resultMsg?.obj as? WebView.WebViewTransport
@@ -2931,7 +3006,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         wv.setDownloadListener(DownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-            startDownload(card, wv, url, userAgent, contentDisposition, mimeType)
+            startDownload(card, tab, wv, url, userAgent, contentDisposition, mimeType)
         })
 
         webViews[tab.id] = wv
@@ -3158,7 +3233,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startDownload(
-        card: CardState, wv: WebView, url: String, userAgent: String?,
+        card: CardState, tab: TabState, wv: WebView, url: String,
+        userAgent: String?,
         contentDisposition: String?, mimeType: String?
     ) {
         // Klik pratinjau video (tanpa atribut download dan tanpa
@@ -3180,7 +3256,7 @@ class MainActivity : AppCompatActivity() {
                 startDataDownload(url, fileName, mimeType)
             url.startsWith("http://", ignoreCase = true) ||
                 url.startsWith("https://", ignoreCase = true) ->
-                startHttpDownload(card, wv, url, fileName, userAgent, mimeType)
+                startHttpDownload(card, tab, wv, url, fileName, userAgent, mimeType)
             else -> Toast.makeText(
                 this, "Unduhan gagal: protokol tautan tidak didukung.",
                 Toast.LENGTH_LONG
@@ -3236,7 +3312,8 @@ class MainActivity : AppCompatActivity() {
      *  Content-Disposition server, isi di-stream ke folder Download.
      *  DownloadManager bawaan gampang gagal di URL ber-auth/redirect. */
     private fun startHttpDownload(
-        card: CardState, wv: WebView, rawUrl: String, initialName: String,
+        card: CardState, tab: TabState, wv: WebView, rawUrl: String,
+        initialName: String,
         userAgent: String?, declaredMime: String?
     ) {
         Toast.makeText(
@@ -3244,7 +3321,7 @@ class MainActivity : AppCompatActivity() {
         ).show()
         val referer = wv.url?.takeIf { it.startsWith("http") }
         val ua = userAgent?.takeIf { it.isNotBlank() } ?: wv.settings.userAgentString
-        val cookieManager = cookieManagerFor(card)
+        val cookieManager = cookieManagerFor(tab)
         Thread {
             var conn: HttpURLConnection? = null
             try {
@@ -3581,9 +3658,11 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
-    private fun profileCookieManager(card: CardState): CookieManager? =
+    private fun profileCookieManager(tab: TabState): CookieManager? =
         if (multiProfileSupported) {
-            ProfileStore.getInstance().getOrCreateProfile("card_${card.id}").cookieManager
+            if (tab.profileName.isBlank()) tab.profileName = "tab_${tab.id}"
+            ProfileStore.getInstance()
+                .getOrCreateProfile(tab.profileName).cookieManager
         } else null
 
     // ---------- Panel cookie tab ini (tombolnya di header) ----------
@@ -3596,7 +3675,7 @@ class MainActivity : AppCompatActivity() {
         val wv = webViews[tab.id]
         val url = wv?.url?.takeIf { it.startsWith("http") } ?: tab.url
         val header = if (url.startsWith("http")) {
-            cookieManagerFor(card)?.getCookie(url)?.trim().orEmpty()
+            cookieManagerFor(tab)?.getCookie(url)?.trim().orEmpty()
         } else ""
         val pairs = parseCookieHeader(header)
 
@@ -3720,7 +3799,7 @@ class MainActivity : AppCompatActivity() {
                     ).apply { topMargin = dp(10) }
                 }
                 actions.addView(pillButton("✎ Edit") {
-                    showEditCookieDialog(card, url, name, value)
+                    showEditCookieDialog(card, tab, url, name, value)
                 }.apply {
                     textSize = 12f
                     setPadding(dp(14), dp(8), dp(14), dp(8))
@@ -3729,7 +3808,7 @@ class MainActivity : AppCompatActivity() {
                     ).apply { marginEnd = dp(8) }
                 })
                 actions.addView(pillButton("🗑 Hapus") {
-                    confirmDeleteCookie(card, url, name)
+                    confirmDeleteCookie(card, tab, url, name)
                 }.apply {
                     textSize = 12f
                     setPadding(dp(14), dp(8), dp(14), dp(8))
@@ -3780,7 +3859,7 @@ class MainActivity : AppCompatActivity() {
         })
         if (pairs.isNotEmpty()) {
             sheet.addView(pillButton("🗑 Hapus semua cookie situs ini") {
-                confirmDeleteAllCookies(card, url, pairs.map { it.first })
+                confirmDeleteAllCookies(card, tab, url, pairs.map { it.first })
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -3793,11 +3872,12 @@ class MainActivity : AppCompatActivity() {
         frame.addView(overlay)
     }
 
-    private fun cookieManagerFor(card: CardState): CookieManager? =
-        profileCookieManager(card) ?: CookieManager.getInstance()
+    private fun cookieManagerFor(tab: TabState): CookieManager? =
+        profileCookieManager(tab) ?: CookieManager.getInstance()
 
     private fun showEditCookieDialog(
-        card: CardState, url: String, oldName: String, oldValue: String
+        card: CardState, tab: TabState, url: String,
+        oldName: String, oldValue: String
     ) {
         val pad = dp(20)
         val form = LinearLayout(this).apply {
@@ -3864,7 +3944,7 @@ class MainActivity : AppCompatActivity() {
                         Toast.LENGTH_LONG
                     ).show()
                     else -> {
-                        val cm = cookieManagerFor(card)
+                        val cm = cookieManagerFor(tab)
                         if (cm == null || !url.startsWith("http")) {
                             Toast.makeText(
                                 this, "Cookie tidak bisa disimpan di tab ini.",
@@ -3891,15 +3971,17 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    private fun confirmDeleteCookie(card: CardState, url: String, name: String) {
+    private fun confirmDeleteCookie(
+        card: CardState, tab: TabState, url: String, name: String
+    ) {
         AlertDialog.Builder(this)
             .setTitle("Hapus cookie?")
             .setMessage(
                 "Cookie '$name' untuk ${hostOf(url)} akan dihapus dari " +
-                    "card ${card.name}. Situs bisa meminta login lagi."
+                    "tab ini di card ${card.name}. Situs bisa meminta login lagi."
             )
             .setPositiveButton("Hapus") { _, _ ->
-                val cm = cookieManagerFor(card)
+                val cm = cookieManagerFor(tab)
                 if (cm != null) {
                     deleteCookieEverywhere(cm, url, name)
                     cm.flush()
@@ -3912,16 +3994,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun confirmDeleteAllCookies(
-        card: CardState, url: String, names: List<String>
+        card: CardState, tab: TabState, url: String, names: List<String>
     ) {
         AlertDialog.Builder(this)
             .setTitle("Hapus semua cookie situs ini?")
             .setMessage(
                 "${names.size} cookie untuk ${hostOf(url)} akan dihapus dari " +
-                    "card ${card.name}. Situs bisa meminta login lagi."
+                    "tab ini di card ${card.name}. Situs bisa meminta login lagi."
             )
             .setPositiveButton("Hapus semua") { _, _ ->
-                val cm = cookieManagerFor(card)
+                val cm = cookieManagerFor(tab)
                 if (cm != null) {
                     for (name in names) deleteCookieEverywhere(cm, url, name)
                     cm.flush()
@@ -4411,7 +4493,7 @@ class MainActivity : AppCompatActivity() {
                             conn.setRequestProperty(
                                 "User-Agent", wv.settings.userAgentString ?: ""
                             )
-                            CookieManager.getInstance().getCookie(src)?.let {
+                            profileCookieManager(tab)?.getCookie(src)?.let {
                                 conn.setRequestProperty("Cookie", it)
                             }
                             conn.inputStream.use {
@@ -5202,7 +5284,12 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         syncCurrentTab()
         if (multiProfileSupported) {
-            for (card in cards) profileCookieManager(card)?.flush()
+            val flushed = mutableSetOf<String>()
+            for (card in cards) for (tab in card.tabs) {
+                if (flushed.add(tab.profileName)) {
+                    profileCookieManager(tab)?.flush()
+                }
+            }
         }
         saveState()
     }

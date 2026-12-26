@@ -117,6 +117,11 @@ object AdBlocker {
         return h == "stealthy.co" || h.endsWith(".stealthy.co")
     }
 
+    fun isShifterHost(host: String): Boolean {
+        val h = host.lowercase()
+        return h == "shifter.io" || h.endsWith(".shifter.io")
+    }
+
     fun isSpotifyHost(host: String): Boolean {
         val h = host.lowercase()
         return h == "spotify.com" || h.endsWith(".spotify.com")
@@ -155,6 +160,19 @@ object AdBlocker {
         // session..." selamanya. Seluruh jalur Stealthy dilindungi,
         // adblocker situs lain tetap jalan.
         if (isStealthyHost(host)) return false
+
+        // Web proxy Shifter: sesi browsing hidup di shifter.io/
+        // subdomainnya (iframe, websocket, gateway) dan dimulai
+        // sesudah reCAPTCHA Google. Memotong satu jalur saja
+        // membuat tab sesi nyangkut "Preparing your browsing
+        // session..." selamanya. Seluruh Shifter + reCAPTCHA
+        // dilindungi; adblocker situs lain tetap jalan.
+        if (isShifterHost(host)) return false
+        if (host == "recaptcha.net" || host.endsWith(".recaptcha.net") ||
+            host == "www.gstatic.com" && path.startsWith("/recaptcha") ||
+            (host == "google.com" || host.endsWith(".google.com")) &&
+            path.startsWith("/recaptcha")
+        ) return false
 
         // Jalur iklan/pelacakan di domain besar yang tidak bisa diblokir utuh.
         if ((host == "facebook.com" || host.endsWith(".facebook.com")) &&
