@@ -112,6 +112,11 @@ object AdBlocker {
     // Label subdomain yang hampir selalu iklan: ads.*, ad.*, adservice.*
     private val blockedLabels = setOf("ads", "ad", "adservice", "adserver", "banner", "banners")
 
+    fun isStealthyHost(host: String): Boolean {
+        val h = host.lowercase()
+        return h == "stealthy.co" || h.endsWith(".stealthy.co")
+    }
+
     fun isSpotifyHost(host: String): Boolean {
         val h = host.lowercase()
         return h == "spotify.com" || h.endsWith(".spotify.com")
@@ -143,6 +148,13 @@ object AdBlocker {
             host.endsWith(".fbcdn.net") || host.endsWith(".fbsbx.com") ||
             host == "graph.facebook.com"
         ) return false
+
+        // Web proxy Stealthy: sesi browsing-nya hidup di subdomain
+        // stealthy.co (iframe sesi, websocket, aset). Memotong satu
+        // saja membuat halaman nyangkut "Preparing your browsing
+        // session..." selamanya. Seluruh jalur Stealthy dilindungi,
+        // adblocker situs lain tetap jalan.
+        if (isStealthyHost(host)) return false
 
         // Jalur iklan/pelacakan di domain besar yang tidak bisa diblokir utuh.
         if ((host == "facebook.com" || host.endsWith(".facebook.com")) &&

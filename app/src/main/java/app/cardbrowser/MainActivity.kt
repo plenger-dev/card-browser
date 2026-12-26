@@ -330,6 +330,9 @@ class MainActivity : AppCompatActivity() {
     private fun isSpotifyUrl(url: String): Boolean =
         AdBlocker.isSpotifyHost(hostOf(url))
 
+    private fun isStealthyUrl(url: String): Boolean =
+        AdBlocker.isStealthyHost(hostOf(url))
+
     /** Spotify: catat tab yang sedang playing (dikecualikan dari mati
      *  30 detik seperti YouTube) + mute otomatis saat iklan terdeteksi
      *  di player, volume dipulihkan sesudahnya. Skip tidak dipaksakan
@@ -2473,6 +2476,17 @@ class MainActivity : AppCompatActivity() {
                 // pas selebar layar HP, bisa dicubit zoom sesudahnya.
                 val screenW = resources.displayMetrics.widthPixels
                 wv.setInitialScale((screenW * 100 / 1280).coerceIn(10, 100))
+            } else if (isStealthyUrl(tab.url)) {
+                // Web proxy Stealthy: UA Chrome mobile tanpa penanda
+                // "; wv" WebView, sesi proxy-nya menolak/menggantung
+                // browser yang terdeteksi WebView.
+                userAgentString =
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) " +
+                    "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                    "Chrome/126.0.0.0 Mobile Safari/537.36"
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                wv.setInitialScale(0)
             } else {
                 // null mengembalikan user-agent bawaan WebView (mobile).
                 userAgentString = null
@@ -2701,6 +2715,12 @@ class MainActivity : AppCompatActivity() {
             loadWithOverviewMode = true
             useWideViewPort = true
             cacheMode = WebSettings.LOAD_DEFAULT
+            // Web proxy (Stealthy) menyajikan sesi lewat iframe/
+            // websocket yang bisa mencampur http di halaman https.
+            // Mode kompatibilitas mengizinkan subresource campuran
+            // yang aman; bawaan WebView menolaknya dan sesi proxy
+            // nyangkut di "Preparing your browsing session...".
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             allowContentAccess = true
             @Suppress("DEPRECATION")
             allowFileAccess = true
@@ -2748,6 +2768,17 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                // Masuk web proxy Stealthy dari tab biasa: ganti UA
+                // sekali (tanpa penanda WebView) lalu muat ulang,
+                // sesudah itu UA sudah bersih dan tidak reload lagi.
+                if (view != null && isStealthyUrl(url ?: "") &&
+                    (view.settings.userAgentString ?: "").contains("; wv")
+                ) {
+                    tab.url = url ?: tab.url
+                    applyDesktopMode(view, tab)
+                    view.reload()
+                    return
+                }
                 // Cadangan hook blob bila document-start tidak didukung:
                 // dipasang sedini mungkin di tiap halaman baru.
                 if (view != null && (url?.startsWith("http") == true)) {
@@ -2775,7 +2806,12 @@ class MainActivity : AppCompatActivity() {
                     // dimuat; pindai tanpa menunggu king membuka pratinjau.
                     approvalHandler.postDelayed({ pollApprovalCards() }, 600)
                 }
-                if (view != null && adBlockEnabled) {
+                // Skrip kosmetik adblocker tidak disuntikkan ke web
+                // proxy Stealthy: wadah sesi proxy bisa ikut
+                // disembunyikan dan sesinya tidak pernah selesai.
+                if (view != null && adBlockEnabled &&
+                    !isStealthyUrl(url ?: "")
+                ) {
                     view.evaluateJavascript(AdBlocker.cosmeticJs, null)
                 }
                 if (view != null && isYouTubeUrl(url ?: "")) {
